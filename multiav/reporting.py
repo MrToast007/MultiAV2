@@ -113,9 +113,16 @@ def parse_bool(value):
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+
+
 def csv_cell(value):
-    # keep the ; separated format intact and prevent spreadsheet formula injection
-    text = str(value).replace(";", ",").replace("\n", " ").replace("\r", "")
-    if text[:1] in ("=", "+", "-", "@") and text.strip("-") != "":
-        text = "'" + text
+    """Keep the ; separated format intact and prevent spreadsheet formula injection (OWASP)."""
+    text = str(value).replace(";", ",").replace("\n", " ").replace("\r", " ")
+    stripped = text.lstrip()
+    is_plain_dash = stripped != "" and stripped.strip("-") == ""
+    if stripped[:1] in CSV_FORMULA_TRIGGERS and not is_plain_dash:
+        return "'" + text
+    if text[:1] == "\t":
+        return "'" + text
     return text

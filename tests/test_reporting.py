@@ -71,6 +71,10 @@ def test_parse_bool(value, expected):
     ("clean", "clean"),
     ("a;b\nc", "a,b c"),
     ("=HYPERLINK(1)", "'=HYPERLINK(1)"),
+    ("  =cmd|' /C calc'!A0", "'  =cmd|' /C calc'!A0"),
+    ("\t=1+1", "'\t=1+1"),
+    ("\r@SUM(A1)", "' @SUM(A1)"),
+    ("+1", "'+1"),
     ("-", "-"),
     (42, "42"),
 ])

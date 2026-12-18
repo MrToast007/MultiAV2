@@ -76,7 +76,7 @@ def test_scan_in_running_container_should_copy_scan_and_cleanup_without_shell_sy
     assert result["result"] == "Eicar-Signature"
     assert machine.commands == [
         "docker cp /tmp/malware/sample fake-container:/malware/sample",
-        "docker exec fake-container /bin/avscan --timeout 120 sample",
+        "docker exec fake-container /usr/local/bin/avscan --timeout 120 sample",
         "docker exec fake-container rm -f /malware/sample",
     ]
     assert not any(">" in command or "&&" in command for command in machine.commands)

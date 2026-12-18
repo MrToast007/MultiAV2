@@ -25,31 +25,11 @@
 #
 # Description:
 #
-# This script implements a very basic wrapper around various AV engines
-# available for Linux using their command line scanners with the only
-# exception of ClamAV. The currently supported AV engines are listed
-# below:
-#
-#   * ClamAV (Fast)
-#   * F-Prot (Fast)
-#   * Comodo (Fast)
-#   * BitDefender (Medium)
-#   * ESET (Slow)
-#   * Avira (Slow)
-#   * Sophos (Medium)
-#   * Avast (Fast)
-#   * AVG (Fast)
-#   * DrWeb (Slow)
-#   * McAfee (Very slow, only enabled when running all the engines)
-#   * Ikarus (Medium, using wine in Linux/Unix)
-#   * F-Secure (Fast)
-#   * Kaspersky (Fast)
-#   * Zoner Antivirus (Fast)
-#   * MicroWorld-eScan (Fast)
-#   * Cyren (Fast)
-#   * QuickHeal (Fast)
-#
-# Support for the Kaspersky AV engine includes MacOSX, Windows, and Linux
+# This script runs AV engines and file analysis tools, each in its own docker
+# image built from multiav/plugins (see ENGINE_CLASSES below). Free engines:
+# ClamAV, YARA, FileInfo, PEScan, FLOSS and Windows Defender (loadlibrary);
+# hash lookups: Shadowserver, VirusTotal and NSRL; licensed engines that need
+# vendor files: Avast, Dr.Web, McAfee/Trellix, Kaspersky, IKARUS and eScan.
 #
 # Features:
 #
@@ -60,6 +40,8 @@
 import glob
 import json
 import os
+import re
+import shlex
 
 from enum import Enum
 from hashlib import sha1
@@ -69,6 +51,9 @@ from multiav.multiactionpromise import MultiActionPromise
 from multiav.scannerstrategy import ScannerStrategy
 
 MALWARE_DIR = "/tmp/malware"
+SCANNER_COMMAND = "/usr/local/bin/avscan"
+NSRL_DATABASE_MOUNT = "/opt/nsrl/rds.db"
+ICAP_SECTION_PREFIX = "ICAP:"
 SAMPLE_FILE_MODE = 0o664
 MIN_JSON_RESPONSE_LENGTH = len('{"0":0}')
 HASH_LOOKUP_MAX_ATTEMPTS = 3
@@ -125,10 +110,15 @@ class CDockerAvScanner():
         self.container_build_url_override = self.cfg_parser.gets(self.name, "DOCKER_BUILD_URL_OVERRIDE", None)
         self.container_run_command_arguments = dict()
         self.container_run_docker_parameters = dict()
+        # passed to the container as --env NAME=VALUE (quoted), e.g. API keys
+        self.container_environment = dict()
+        # folder under multiav/plugins holding the Dockerfile; defaults to container_name
+        self.plugin_folder = None
         self.container_build_params = dict()
         self.update_pull_supported = True
         self.update_command_supported = True
-        self.binary_path = "/bin/avscan"
+        # every image built from multiav/plugins exposes the same command
+        self.binary_path = SCANNER_COMMAND
         self.container_additional_files = []
 
     def is_disabled(self):
@@ -243,8 +233,6 @@ class CFileInfo(CDockerAvScanner):
         self.speed = AV_SPEED.ULTRA
         self.plugin_type = PLUGIN_TYPE.METADATA
         self.container_name = "fileinfo"
-        self.binary_path = "/bin/info"
-        self.update_command_supported = False
 
 
 class CPEScanMalicePlugin(CDockerAvScanner):
@@ -253,8 +241,6 @@ class CPEScanMalicePlugin(CDockerAvScanner):
         self.speed = AV_SPEED.FAST
         self.plugin_type = PLUGIN_TYPE.FILE_FORMATS
         self.container_name = "pescan"
-        self.binary_path = "/usr/sbin/pescan"
-        self.container_run_command_arguments["scan"] = None
         self.update_command_supported = False
 
 
@@ -264,7 +250,6 @@ class CFlossMalicePlugin(CDockerAvScanner):
         self.speed = AV_SPEED.SLOW
         self.plugin_type = PLUGIN_TYPE.FILE_FORMATS
         self.container_name = "floss"
-        self.binary_path = "/bin/flscan"
         self.update_command_supported = False
 
 
@@ -278,39 +263,12 @@ class CWindowsDefenderMalicePlugin(CDockerAvScanner):
         self.container_additional_files.append("seccomp.json")
 
 
-class CSophosMalicePlugin(CDockerAvScanner):
-    def __init__(self, cfg_parser):
-        CDockerAvScanner.__init__(self, cfg_parser, "Sophos")
-        self.speed = AV_SPEED.SLOW
-        self.plugin_type = PLUGIN_TYPE.AV
-        self.container_name = "sophos"
-
-
 class CAvastMalicePlugin(CDockerAvScanner):
     def __init__(self, cfg_parser):
         CDockerAvScanner.__init__(self, cfg_parser, "Avast")
         self.speed = AV_SPEED.FAST
         self.plugin_type = PLUGIN_TYPE.AV
         self.container_name = "avast"
-        self.container_additional_files.append("license.avastlic")
-        self.container_run_docker_parameters["-v /home/ubuntu/license.avastlic:/etc/avast/license.avastlic"] = None
-
-
-class CAvgMalicePlugin(CDockerAvScanner):
-    def __init__(self, cfg_parser):
-        CDockerAvScanner.__init__(self, cfg_parser, "Avg")
-        self.speed = AV_SPEED.ULTRA
-        self.plugin_type = PLUGIN_TYPE.AV
-        self.container_name = "avg"
-
-
-class CBitDefenderMalicePlugin(CDockerAvScanner):
-    def __init__(self, cfg_parser):
-        CDockerAvScanner.__init__(self, cfg_parser, "BitDefender")
-        self.speed = AV_SPEED.MEDIUM
-        self.plugin_type = PLUGIN_TYPE.AV
-        self.container_name = "bitdefender"
-        self.container_build_params["BDKEY"] = cfg_parser.get(self.name, "LICENSE_KEY")
 
 
 class CClamAVMalicePlugin(CDockerAvScanner):
@@ -319,14 +277,6 @@ class CClamAVMalicePlugin(CDockerAvScanner):
         self.speed = AV_SPEED.ULTRA
         self.plugin_type = PLUGIN_TYPE.AV
         self.container_name = "clamav"
-
-
-class CComodoMalicePlugin(CDockerAvScanner):
-    def __init__(self, cfg_parser):
-        CDockerAvScanner.__init__(self, cfg_parser, "Comodo")
-        self.speed = AV_SPEED.FAST
-        self.plugin_type = PLUGIN_TYPE.AV
-        self.container_name = "comodo"
 
 
 class CDrWebMalicePlugin(CDockerAvScanner):
@@ -343,22 +293,6 @@ class CEScanMalicePlugin(CDockerAvScanner):
         self.speed = AV_SPEED.FAST
         self.plugin_type = PLUGIN_TYPE.AV
         self.container_name = "escan"
-
-
-class CFProtMalicePlugin(CDockerAvScanner):
-    def __init__(self, cfg_parser):
-        CDockerAvScanner.__init__(self, cfg_parser, "FProt")
-        self.speed = AV_SPEED.FAST
-        self.plugin_type = PLUGIN_TYPE.AV
-        self.container_name = "fprot"
-
-
-class CFSecureMalicePlugin(CDockerAvScanner):
-    def __init__(self, cfg_parser):
-        CDockerAvScanner.__init__(self, cfg_parser, "FSecure")
-        self.speed = AV_SPEED.MEDIUM
-        self.plugin_type = PLUGIN_TYPE.AV
-        self.container_name = "fsecure"
 
 
 class CKasperskyMalicePlugin(CDockerAvScanner):
@@ -383,8 +317,6 @@ class CYaraMalicePlugin(CDockerAvScanner):
         self.speed = AV_SPEED.MEDIUM
         self.plugin_type = PLUGIN_TYPE.METADATA
         self.container_name = "yara"
-        self.binary_path = "/bin/scan"
-        self.update_command_supported = False
 
 
 class CShadowServerMalicePlugin(CDockerHashLookupService):
@@ -393,7 +325,6 @@ class CShadowServerMalicePlugin(CDockerHashLookupService):
         self.speed = AV_SPEED.FAST
         self.plugin_type = PLUGIN_TYPE.INTEL
         self.container_name = "shadow-server"
-        self.binary_path = "/bin/shadow-server"
         self.update_command_supported = False
 
 
@@ -403,8 +334,9 @@ class CVirusTotalMalicePlugin(CDockerHashLookupService):
         self.speed = AV_SPEED.FAST
         self.plugin_type = PLUGIN_TYPE.INTEL
         self.container_name = "virustotal"
-        self.container_run_command_arguments["--api"] = cfg_parser.get(self.name, "API_KEY")
-        self.binary_path = "/bin/virustotal"
+        api_key = (cfg_parser.gets(self.name, "API_KEY", "") or "").strip()
+        if api_key:
+            self.container_environment["VT_API_KEY"] = api_key
         self.update_command_supported = False
 
 
@@ -414,7 +346,10 @@ class CNationalSoftwareReferenceLibraryMalicePlugin(CDockerHashLookupService):
         self.speed = AV_SPEED.FAST
         self.plugin_type = PLUGIN_TYPE.INTEL
         self.container_name = "nsrl"
-        self.binary_path = "/bin/nsrl"
+        database_path = (cfg_parser.gets(self.name, "DATABASE_PATH", "") or "").strip()
+        if database_path:
+            mount = "{0}:{1}:ro".format(database_path, NSRL_DATABASE_MOUNT)
+            self.container_run_docker_parameters["--volume"] = shlex.quote(mount)
         self.update_command_supported = False
 
 
@@ -427,12 +362,52 @@ class CIkarusMalicePlugin(CDockerAvScanner):
         self.container_run_docker_parameters["--shm-size"] = "256m"  # default is 64m. Bus error on scan if omitted
 
 
-class CAviraMalicePlugin(CDockerAvScanner):
+class CIcapScanner(CDockerAvScanner):
+    """An antivirus server reached over ICAP, configured by an [ICAP:<Name>] section.
+
+    One subclass per section is created by icap_engine_classes(); each gets its own
+    image tag (multiav/icap-<name>) built from the shared multiav/plugins/icap folder.
+    """
+    SECTION = None
+
     def __init__(self, cfg_parser):
-        CDockerAvScanner.__init__(self, cfg_parser, "Avira")
+        CDockerAvScanner.__init__(self, cfg_parser, self.SECTION)
+        label = self.SECTION[len(ICAP_SECTION_PREFIX):]
         self.speed = AV_SPEED.FAST
         self.plugin_type = PLUGIN_TYPE.AV
-        self.container_name = "avira"
+        self.container_name = "icap-{0}".format(icap_slug(label))
+        self.plugin_folder = "icap"
+        # the ICAP server is outside the container, so the container needs a routed network
+        self.container_requires_internet = int(cfg_parser.gets(self.name, "ENABLE_INTERNET_ACCESS", 1)) == 1
+        self.container_environment["ICAP_URL"] = (cfg_parser.gets(self.name, "URL", "") or "").strip()
+        self.container_environment["ICAP_MODE"] = (cfg_parser.gets(self.name, "MODE", "respmod") or "").strip()
+        self.container_environment["ICAP_NAME"] = label
+        self.update_command_supported = False
+
+
+def icap_slug(label):
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    if not slug:
+        raise ValueError("[{0}{1}] needs a name made of letters or digits".format(ICAP_SECTION_PREFIX, label))
+    return slug
+
+
+def icap_engine_classes(cfg_parser):
+    """One engine class per [ICAP:<Name>] section in the config."""
+    classes = []
+    for section in cfg_parser.sections():
+        if section.startswith(ICAP_SECTION_PREFIX) and len(section) > len(ICAP_SECTION_PREFIX):
+            class_name = "CIcap_{0}".format(icap_slug(section[len(ICAP_SECTION_PREFIX):]).replace("-", "_"))
+            classes.append(type(class_name, (CIcapScanner,), {"SECTION": section}))
+    return classes
+
+
+ENGINE_CLASSES = (CFileInfo, CWindowsDefenderMalicePlugin, CAvastMalicePlugin,
+                  CClamAVMalicePlugin, CDrWebMalicePlugin, CEScanMalicePlugin,
+                  CKasperskyMalicePlugin, CMcAfeeMalicePlugin, CYaraMalicePlugin,
+                  CShadowServerMalicePlugin, CVirusTotalMalicePlugin,
+                  CNationalSoftwareReferenceLibraryMalicePlugin, CPEScanMalicePlugin,
+                  CFlossMalicePlugin, CIkarusMalicePlugin)
 
 
 class InvalidScannerStrategyException(Exception):
@@ -442,14 +417,7 @@ class InvalidScannerStrategyException(Exception):
 # -----------------------------------------------------------------------
 class CMultiAV:
     def __init__(self, scanner_strategy, config_parser, auto_pull=False, auto_start=False):
-        self.engines = [CFileInfo, CWindowsDefenderMalicePlugin,
-                        CSophosMalicePlugin, CAvastMalicePlugin, CAvgMalicePlugin,
-                        CBitDefenderMalicePlugin, CClamAVMalicePlugin, CComodoMalicePlugin,
-                        CDrWebMalicePlugin, CEScanMalicePlugin, CFProtMalicePlugin,
-                        CFSecureMalicePlugin, CKasperskyMalicePlugin, CMcAfeeMalicePlugin,
-                        CYaraMalicePlugin, CShadowServerMalicePlugin, CVirusTotalMalicePlugin,
-                        CNationalSoftwareReferenceLibraryMalicePlugin, CPEScanMalicePlugin,
-                        CFlossMalicePlugin, CIkarusMalicePlugin, CAviraMalicePlugin]
+        self.engines = list(ENGINE_CLASSES) + icap_engine_classes(config_parser)
 
         self.parser = config_parser
 

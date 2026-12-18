@@ -3,6 +3,23 @@
 History
 -------
 
+0.3.0 (2026-12-18)
+~~~~~~~~~~~~~~~~~~
+
+* Scanner images are now built from ``multiav/plugins`` (Debian trixie, Python 3.13) and tagged
+  ``multiav/<engine>`` instead of pulling the unmaintained 2019 ``malice/*`` images.
+* One shared ``avscan`` runtime per image; "Update plugins" rebuilds without cache and refreshes signatures.
+* Free engines: ClamAV, YARA (YARA Forge rules), FileInfo, PEScan, FLOSS 3.2, Windows Defender (loadlibrary x64),
+  Shadowserver, VirusTotal API v3 and NSRL RDSv3 (mounted database).
+* Licensed engines build from vendor files you supply: Avast, Dr.Web, McAfee/Trellix, plus experimental
+  Kaspersky, IKARUS and eScan.
+* Removed discontinued engines: AVG, Avira, BitDefender, Comodo, F-Prot, F-Secure and Sophos.
+* VirusTotal's key is passed as an environment variable instead of a command-line flag.
+* New "Scanner images" workflow builds and EICAR-tests every free image.
+* ICAP engine: any antivirus server that speaks ICAP (ESET, Bitdefender Security Server, WithSecure Atlant,
+  Sophos SAVDI, Kaspersky Scan Engine, ...) can be added with an ``[ICAP:<Name>]`` config section.
+* Environment overrides for sections with punctuation use "_" (``[ICAP:ESET] URL`` -> ``MULTIAV_ICAP_ESET_URL``).
+
 0.2.0 (2026-12-18)
 ~~~~~~~~~~~~~~~~~~
 

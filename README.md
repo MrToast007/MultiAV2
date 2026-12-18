@@ -24,7 +24,7 @@ pip install -e .
 # local PostgreSQL matching the defaults in multiav/config.cfg
 docker compose up -d db
 
-# pulls the plugin images on first start, then serves http://localhost:8080
+# builds the enabled scanner images on first start (several minutes), then serves http://localhost:8080
 python multiav/scripts/runserver.py 8080
 ```
 
@@ -36,10 +36,35 @@ Every option can be overridden with an environment variable, which is the recomm
 | `[MULTIAV] DATABASE_PASSWORD` | `MULTIAV_DATABASE_PASSWORD` |
 | `[MULTIAV] DATABASE_HOST` / `DATABASE_PORT` | `MULTIAV_DATABASE_HOST` / `MULTIAV_DATABASE_PORT` |
 | `[VirusTotal] API_KEY` | `MULTIAV_VIRUSTOTAL_API_KEY` |
-| `[BitDefender] LICENSE_KEY` | `MULTIAV_BITDEFENDER_LICENSE_KEY` |
+| `[NSRL] DATABASE_PATH` | `MULTIAV_NSRL_DATABASE_PATH` |
+| `[MULTIAV] PLUGIN_BUILD_CONTEXT` | `MULTIAV_PLUGIN_BUILD_CONTEXT` |
 
 REST API: `POST /api/v1/sample` (JSON: `sample` base64, `sample_name`, `minspeed`, `allow_internet`),
 `GET /api/v1/sample/<report id>`, `GET /api/v1/sample` and `GET /api/v1/scanner`.
+
+### Scanner images
+
+Every engine runs in its own image, built from `multiav/plugins/<engine>/Dockerfile` on current
+Debian (python:3.13-slim-trixie) and tagged `multiav/<engine>`. MultiAV builds them itself; to build one by hand:
+
+```bash
+cd multiav/plugins
+docker build -t multiav/clamav:latest -f clamav/Dockerfile .
+```
+
+Each image answers the same small protocol through its `avscan` command (`avscan FILE`, `avscan lookup HASH`,
+`avscan update`, `avscan --version`), implemented once in `multiav/plugins/common`. "Update plugins" in the
+web UI rebuilds the image and runs `avscan update`, so signatures and engines are always current.
+
+Licensed engines need files only the vendor can give you. Put them in `multiav/plugins/<engine>/vendor/`
+(each folder has a README listing what to add), then set `DISABLED=False` for that engine. Those folders
+are git-ignored and only visible to their own image build, so keys are never committed or shared between images.
+
+ICAP servers need no vendor files: add a `[ICAP:<Name>]` section with the server's `URL` (see the example at
+the end of `config.cfg`). Each section becomes its own engine and image (`multiav/icap-<name>`); the antivirus
+runs and updates itself on that server, and its ISTag is shown as the engine version.
+
+The `Scanner images` GitHub workflow builds every free image and scans the EICAR test file with it.
 
 ### Development
 
@@ -51,8 +76,11 @@ pytest
 
 ### Known limitations
 
-* The [malice plugin images](https://hub.docker.com/u/malice) were last published in 2019 and are no longer maintained.
-  Several vendor update servers behind them are offline, so "Update plugins" can fail for some engines.
+* Licensed engines (Avast, Dr.Web, McAfee/Trellix, Kaspersky, IKARUS, eScan) are written against the vendors'
+  documented command-line tools but could not be tested without licenses. Kaspersky, IKARUS and eScan are
+  experimental; please report what their output looks like if parsing is off.
+* Engines removed because the product is discontinued or only installs through a cloud console:
+  AVG, Avira, BitDefender (bdscan), Comodo, F-Prot, F-Secure (fsav) and Sophos (SAV for Linux).
 * The auto-scale strategy relies on `docker-machine`, which Docker archived in 2021. It still works with
   [GitLab's maintained fork](https://gitlab.com/gitlab-org/ci-cd/docker-machine), but needs a driver for your provider.
 
@@ -65,28 +93,26 @@ pytest
 * **Reproducible, reliable results** - Reports specially designed to contain all information required to reproduce scan results
 * **Effortless updating** - One click AV engine update, guarantee that the shown av versions are used for scans (no unnoticed updates possible by design)
 * **Multiple scanning strategies** - define how your scans are executed / scheduled. Locally, Locally with a global limit or using the powerfull **auto scaleing system** supporting 17 hypervisors and cloud computing services
-* **Scan samples with 14 AV plugins**:
-  * Avast[**Requires License**] - Repo: [here](https://github.com/malice-plugins/avast)
-  * Avg [*Update Not Working*] - Repo: [here](https://github.com/malice-plugins/avg)
-  * Avira[**Requires License**] - Repo: [here](https://github.com/malice-plugins/avira)
-  * BitDefender[**Requires License**] - Repo: [here](https://github.com/malice-plugins/bitdefender)
-  * Comodo - Repo: [here](https://github.com/malice-plugins/comodo)
-  * ClamAV - Repo: [here](https://github.com/malice-plugins/clamav)
-  * DrWeb - Repo: [here](https://github.com/malice-plugins/drweb)
-  * FProt - Repo: [here](https://github.com/malice-plugins/fprot)
-  * EScan - Repo: [here](https://github.com/malice-plugins/escan)
-  * FSecure - Repo: [here](https://github.com/malice-plugins/fsecure)
-  * Kaspersky[**Requires License**] - Repo: [here](https://github.com/malice-plugins/kaspersky)
-  * McAfee - Repo: [here](https://github.com/malice-plugins/mcafee)
-  * Sophos - Repo: [here](https://github.com/malice-plugins/sophos)
-  * Windows Defender - Repo: [here](https://github.com/malice-plugins/windows-defender)
+* **Scan samples with 8 AV engines** (images in `multiav/plugins`):
+  * ClamAV - free
+  * Windows Defender (Microsoft's engine via [loadlibrary](https://github.com/taviso/loadlibrary)) - free, disabled by default
+  * Avast Business Antivirus for Linux [**Requires License**]
+  * Dr.Web for Linux [**Requires Key**, 30-day demo available]
+  * McAfee / Trellix Command Line Scanner [**Requires Installer**]
+  * Kaspersky Endpoint Security for Linux [**Requires License**, experimental, not for US customers]
+  * IKARUS T3 [**Requires Files from IKARUS**, experimental]
+  * eScan for Linux [**Requires Installer**, experimental]
+  * Any antivirus server that speaks ICAP (ESET File Security, Bitdefender Security Server, WithSecure Atlant,
+    Sophos SAVDI, Kaspersky Scan Engine, Skyhigh Web Gateway, c-icap + ClamAV) - one `[ICAP:<Name>]` section per server
 * **Gain additional information using 7 Intel, File format or Metadata plugins**:
-  * FileInfo (exiftool, TRiD and ssdeep) - Repo: [here](https://github.com/malice-plugins/fileinfo)
-  * Floss - Repo: [here](https://github.com/malice-plugins/floss)
-  * NationalSoftwareReferenceLibrary - Repo: [here](https://github.com/malice-plugins/nsrl)
-  * PEScan - Repo: [here](https://github.com/malice-plugins/pescan)
-  * VirusTotal[**Requires API Key**] - Repo: [here](https://github.com/malice-plugins/virustotal)
-  * Yara - Repo: [here](https://github.com/malice-plugins/yara)
-  
+  * FileInfo (libmagic, ssdeep, TrID and ExifTool)
+  * FLOSS (Mandiant)
+  * PEScan (pefile)
+  * YARA (with the [YARA Forge](https://github.com/YARAHQ/yara-forge) rule set)
+  * Shadowserver Bin Check (known-good lookup)
+  * VirusTotal [**Requires API Key**]
+  * NSRL [**Requires the RDSv3 database**]
+
 ## Contributors
-Thanx to @jampe @joxeankoret @blacktop
+Thanx to @jampe @joxeankoret @blacktop. The scanner images are ported from blacktop's archived
+[malice plugins](https://github.com/malice-plugins).

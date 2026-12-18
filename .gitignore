@@ -49,3 +49,7 @@ multiav/multiav.db
 .venv/
 .pytest_cache/
 .ruff_cache/
+
+# licensed scanner files supplied by the user
+multiav/plugins/*/vendor/*
+!multiav/plugins/*/vendor/README.md

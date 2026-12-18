@@ -1,5 +1,6 @@
 import configparser
 import os
+import re
 
 GLOBAL_SECTION = "MULTIAV"
 ENV_PREFIX = "MULTIAV_"
@@ -22,7 +23,9 @@ class SafeConfigParserExtended(configparser.ConfigParser):
     def env_name(section, option):
         if section == GLOBAL_SECTION:
             return ENV_PREFIX + option.upper()
-        return ENV_PREFIX + section.upper() + "_" + option.upper()
+        # e.g. [ICAP:ESET] URL -> MULTIAV_ICAP_ESET_URL
+        section_part = re.sub(r"[^A-Z0-9]+", "_", section.upper()).strip("_")
+        return ENV_PREFIX + section_part + "_" + option.upper()
 
     def _env_override(self, section, option):
         return os.environ.get(self.env_name(section, option))

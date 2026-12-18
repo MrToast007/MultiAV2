@@ -12,3 +12,7 @@ include multiav/seccomp.json
 recursive-include tests *
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]
+graft multiav/plugins
+recursive-exclude multiav/plugins/*/vendor *
+include multiav/plugins/*/vendor/README.md
+global-exclude __pycache__ *.py[cod]

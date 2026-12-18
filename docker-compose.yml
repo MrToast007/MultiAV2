@@ -1,0 +1,18 @@
+# Local PostgreSQL for MultiAV2: docker compose up -d
+# Credentials match the defaults in multiav/config.cfg. Change both (or use the
+# MULTIAV_DATABASE_* environment variables) for anything beyond local testing.
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${MULTIAV_DATABASE_NAME:-mars}
+      POSTGRES_USER: ${MULTIAV_DATABASE_USER:-earth}
+      POSTGRES_PASSWORD: ${MULTIAV_DATABASE_PASSWORD:-moon_secret}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - multiav-db:/var/lib/postgresql/data
+
+volumes:
+  multiav-db:

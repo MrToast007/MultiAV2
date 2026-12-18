@@ -18,7 +18,7 @@ help:
 	@echo "clean-test - remove test and coverage artifacts"
 	@echo "lint - check style with flake8"
 	@echo "test - run tests quickly with the default Python"
-	@echo "test-all - run tests on every Python version with tox"
+	@echo "test-all - run the full test suite"
 	@echo "coverage - check code coverage quickly with the default Python"
 	@echo "docs - generate Sphinx HTML documentation, including API docs"
 	@echo "release - package and upload a release"
@@ -46,16 +46,16 @@ clean-test:
 	rm -fr htmlcov/
 
 lint:
-	flake8 multiav tests
+	ruff check .
 
 test:
-	python setup.py test
+	pytest
 
 test-all:
-	tox
+	pytest
 
 coverage:
-	coverage run --source multiav setup.py test
+	coverage run --source multiav -m pytest
 	coverage report -m
 	coverage html
 	$(BROWSER) htmlcov/index.html
@@ -68,14 +68,12 @@ docs:
 	$(MAKE) -C docs html
 	$(BROWSER) docs/_build/html/index.html
 
-release: clean
-	python setup.py sdist upload
-	python setup.py bdist_wheel upload
+release: dist
+	python -m twine upload dist/*
 
 dist: clean
-	python setup.py sdist
-	python setup.py bdist_wheel
+	python -m build
 	ls -l dist
 
 install: clean
-	python setup.py install
+	pip install .

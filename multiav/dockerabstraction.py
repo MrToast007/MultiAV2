@@ -1,17 +1,51 @@
-from __future__ import print_function
-
-import uuid
-import os
-import time
-import threading
 import datetime
+import os
+import shlex
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass
 
 from rwlock import RWLock
-from subprocess import check_output, CalledProcessError, STDOUT
 
 from multiav.multiactionpromise import MultiActionPromise
 from multiav.exceptions import CreateNetworkException, PullPluginException, CreateDockerMachineMachineException
 from multiav.parallelpromise import ParallelPromise
+
+
+@dataclass
+class CommandResult:
+    returncode: int
+    output: str
+
+    @property
+    def ok(self):
+        return self.returncode == 0
+
+
+def run_local_command(command, shell=False):
+    """Run a command locally and capture stdout+stderr.
+
+    Strings are tokenized with shlex (respecting quotes) unless shell=True.
+    """
+    if shell:
+        args = command
+    elif isinstance(command, str):
+        args = shlex.split(command)
+    else:
+        args = list(command)
+
+    try:
+        completed = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=shell, check=False)
+    except FileNotFoundError as e:
+        return CommandResult(127, str(e))
+
+    return CommandResult(completed.returncode, completed.stdout.decode("utf-8", errors="replace"))
+
+
+def format_failed_engines(engine_names):
+    return ", ".join(str(name) for name in engine_names)
 
 
 class DockerMachine:
@@ -63,7 +97,7 @@ class DockerMachine:
                 containers_to_remove.append(container_id)
                 print(
                     "detected already running multiav container {0} running {1}. removing now to get a clean state...".format(
-                        container_id, engine.name))
+                        container_id, engine.name if engine is not None else container_image_name))
 
             self.remove_containers(containers_to_remove)
 
@@ -105,12 +139,12 @@ class DockerMachine:
                 # print("Container {0} already pulled on machine {1}".format(engine.name, self.id))
                 continue
 
-            def pull_failed_handler(engine_name):
+            def pull_failed_handler(err, engine_name=engine.name):
                 not_pulled.append(engine_name)
-                print("pull of engine {0} failed!".format(engine_name))
+                print("pull of engine {0} failed: {1}".format(engine_name, err))
 
             pull_promise = self.pull_container(engine)
-            pull_promise.then(None, lambda engine_name: pull_failed_handler(engine_name))
+            pull_promise.then(None, pull_failed_handler)
             pull_promises[engine.name] = pull_promise
 
         # wait for completion
@@ -119,7 +153,7 @@ class DockerMachine:
             pull_promise.wait()
 
         if len(not_pulled) != 0:
-            raise PullPluginException(" ".join(str(not_pulled)))
+            raise PullPluginException("Could not pull engines: " + format_failed_engines(not_pulled))
 
         print("All engines pulled!")
 
@@ -170,16 +204,14 @@ class DockerMachine:
             container = DockerContainer(self, engine, self.max_scans_per_container,
                                         self.DOCKER_NETWORK_NO_INTERNET_NAME, self.DOCKER_NETWORK_INTERNET_NAME,
                                         id_overwrite=id_overwrite, run_now=run_now)
-
-            if not disable_indexing:
-                self._append_container_to_list(container)
-
-            return container
         except Exception as e:
-            print("_create_container {0} with engine: {1} on machine {2} Exception: {3}".format(container.id,
-                                                                                                container.engine.name,
-                                                                                                self.id, e))
+            print("_create_container with engine: {0} on machine {1} Exception: {2}".format(engine.name, self.id, e))
             return None
+
+        if not disable_indexing:
+            self._append_container_to_list(container)
+
+        return container
 
     def _list_current_images(self):
         cmd = "docker images --format \"{{.Repository}}\" malice/*:current"
@@ -196,11 +228,9 @@ class DockerMachine:
         return networks
 
     def _list_running_containers(self):
-        cmd = 'docker ps --filter status=running --format "table {{.Image}}\t{{.Names}}"'
+        cmd = 'docker ps --filter status=running --format "{{.Image}},{{.Names}}"'
         output = self.execute_command(cmd)
-        # [['malice/floss:latest','floss'], ...]
-        containers = list(map(lambda x: list(filter(lambda q: q != '', x.split(" "))), output.split("\n")[1:]))
-        return containers
+        return parse_running_containers(output)
 
     def _list_current_exported_images(self):
         images_path = "/tmp"
@@ -253,6 +283,9 @@ class DockerMachine:
                 return None
 
             container = self._create_container(engine, run_now=False)
+
+        if container is None:
+            raise Exception("Could not create container with engine {0} on machine {1}".format(engine.name, self.id))
 
         # start container outside the lock context
         if not container.run():
@@ -328,9 +361,9 @@ class DockerMachine:
     def load_update_file(self, update_file, engine_name):
         def _load_update_file_internal(resolve, reject, update_file, machine_id, engine_name):
             try:
-                output = self.execute_command("docker load -i {0}".format(update_file))
-                if "Error" in output:
-                    raise Exception("docker load error: {0}".format(output))
+                result = self.run_command("docker load -i {0}".format(update_file))
+                if not result.ok:
+                    raise Exception("docker load error: {0}".format(result.output))
                 resolve({
                     "machine_id": machine_id,
                     "engine_name": engine_name,
@@ -342,34 +375,21 @@ class DockerMachine:
         return ParallelPromise(
             lambda resolve, reject: _load_update_file_internal(resolve, reject, update_file, self.id, engine_name))
 
+    def run_command(self, command, call_super=False, shell=False):
+        return run_local_command(command, shell=shell)
+
     def execute_command(self, command, call_super=False, shell=False):
-        '''try:
-            # close_fds=True ?
-            process = subprocess.call(command, stdout=PIPE, close_fds=True)
-            output = process.communicate()[0].strip()
-            return output
-        except Exception as e:
-            print("Exception while executing command: {0} response: {2} exception: {1}".format(command, e, response))
-            return'''
-        try:
-            if not shell:
-                command = command.split(" ")
-
-            output = check_output(command, stderr=STDOUT, shell=shell)
-        except CalledProcessError as e:
-            output = e.output
-
-        return str(output.decode("utf-8"))
+        return self.run_command(command, call_super=call_super, shell=shell).output
 
     def export_images(self, output_file, engine_names):
         def _export_images_internal(resolve, reject, output_file, engine_names):
             try:
                 print("saving update images as {0} to disk now...".format(output_file))
                 images = " ".join(["malice/{0}:current".format(engine_name) for engine_name in engine_names])
-                output = self.execute_command("docker save {1} -o {0}".format(output_file, images), shell=True)
+                result = self.run_command("docker save {1} -o {0}".format(output_file, images))
 
-                if "error" in output.lower():
-                    raise Exception("Update failed: Exception while saving images to disk: {0}".format(output))
+                if not result.ok:
+                    raise Exception("Update failed: Exception while saving images to disk: {0}".format(result.output))
 
                 resolve({
                     "machine_id": self.id,
@@ -400,13 +420,13 @@ class DockerMachine:
                 # print("Container {0} already pulled on machine {1}".format(engine.name, self.id))
                 continue
 
-            def export_failed_handler(engine_name):
+            def export_failed_handler(err, engine_name=engine.name):
                 not_exported.append(engine_name)
-                print("export of engine {0} failed!".format(engine_name))
+                print("export of engine {0} failed: {1}".format(engine_name, err))
 
             export_promise = self.export_images("/tmp/multiav-update-{0}.tar".format(engine.container_name),
                                                 [engine.container_name])
-            export_promise.then(None, lambda engine_name: export_failed_handler(engine_name))
+            export_promise.then(None, export_failed_handler)
             export_promises[engine.name] = export_promise
 
         # wait for completion
@@ -415,7 +435,7 @@ class DockerMachine:
             promise.wait()
 
         if len(not_exported) != 0:
-            raise Exception(" ".join(str(not_exported)))
+            raise Exception("Could not export engines: " + format_failed_engines(not_exported))
 
         print("All engines exported!")
 
@@ -449,6 +469,8 @@ class LocalDynamicDockerMachine(DockerMachine):
 
             container = self._create_container(engine, run_now=False)
             self._container_lock.writer_lock.release()
+            if container is None:
+                raise Exception("Could not create container with engine {0} on machine {1}".format(engine.name, self.id))
 
             if self.max_scans_per_container != 1:
                 if not container.run():
@@ -513,7 +535,7 @@ class LocalStaticDockerMachine(DockerMachine):
         if len(containers) == 0:
             # container was probably marked for removal / stop & / restart => create new one
             container = self._create_container(engine, run_now=True)
-            if not container.try_do_scan(file_path):
+            if container is None or not container.try_do_scan(file_path):
                 return None, None
 
             return container, self
@@ -564,7 +586,7 @@ class DockerMachineMachine(DockerMachine):
             self._shutdown_check_backoff = 1
 
             while True:
-                time.sleep(self.minimal_machine_run_time ** self._shutdown_check_backoff)
+                time.sleep(self.minimal_machine_run_time * self._shutdown_check_backoff)
 
                 if self.try_shutdown():
                     return
@@ -597,9 +619,7 @@ class DockerMachineMachine(DockerMachine):
         cmd = "docker-machine create --driver {0} {1}".format(self.cmd_docker_machine_create, self.id)
 
         # must be executed without env
-        output = DockerMachine.execute_command(self, cmd)
-
-        result = "Docker is up and running!" in output
+        result = run_local_command(cmd).ok
 
         if result:
             # create folder for samples on worker node
@@ -615,8 +635,7 @@ class DockerMachineMachine(DockerMachine):
         cmd = "docker-machine rm -f {0}".format(self.id)
 
         # must be executed without env
-        output = DockerMachine.execute_command(self, cmd)
-        result = "Successfully removed" in output
+        result = run_local_command(cmd).ok
 
         # rise event
         if result:
@@ -625,22 +644,19 @@ class DockerMachineMachine(DockerMachine):
 
         return result
 
-    def execute_command(self, command, call_super=False, dont_prepend_sudo=False):
-        # execute command
+    def run_command(self, command, call_super=False, shell=False, dont_prepend_sudo=False):
         if call_super:
-            output = DockerMachine.execute_command(self, command)
-        else:
-            if command.find("&&") != -1:
-                command = "\"" + command + "\""
+            return run_local_command(command, shell=shell)
 
-            if dont_prepend_sudo:
-                cmd = "docker-machine ssh {0} {1}".format(self.id, command)
-            else:
-                cmd = "docker-machine ssh {0} sudo {1}".format(self.id, command)
+        # run on the worker node: quote the command so the remote shell sees the same arguments
+        remote_args = shlex.split(command) if isinstance(command, str) else list(command)
+        if not dont_prepend_sudo:
+            remote_args = ["sudo"] + remote_args
 
-            output = DockerMachine.execute_command(self, cmd)
+        return run_local_command(["docker-machine", "ssh", self.id, shlex.join(remote_args)])
 
-        return output
+    def execute_command(self, command, call_super=False, shell=False, dont_prepend_sudo=False):
+        return self.run_command(command, call_super=call_super, shell=shell, dont_prepend_sudo=dont_prepend_sudo).output
 
     def umount_shared_storage(self):
         # remove dir
@@ -659,21 +675,17 @@ class DockerMachineMachine(DockerMachine):
         # /tmp /tmp/multiav-0c309a7c-7e2a-11e9-b6fb-fa163e30c982/
         cmd = "docker-machine mount {0}:/tmp/malware /tmp/{0}".format(self.id)
 
-        # are other machines running? if so copy all their files
-        output = self.execute_command(cmd, call_super=True)
-
-        # rise event
-        return "Error" not in output
+        return self.run_command(cmd, call_super=True).ok
 
     def copy_image_to_machine(self, engine_name, update_file):
         def _copy_function(resolve, reject, machine, engine_name, update_file):
             try:
                 # use docker-machine scp -d to copy deltas only (using rsync)
-                output = self.execute_command("docker-machine scp -d {0} {1}:{0}".format(update_file, machine.id),
-                                              call_super=True)
+                result = self.run_command("docker-machine scp -d {0} {1}:{0}".format(update_file, machine.id),
+                                          call_super=True)
 
-                if "Error" in output:
-                    raise Exception("SCP error: {0}".format(output))
+                if not result.ok:
+                    raise Exception("SCP error: {0}".format(result.output))
 
                 resolve({
                     "machine": self,
@@ -696,12 +708,14 @@ class DockerMachineMachine(DockerMachine):
                 print("engine image file {0} not existent on worker {1}. copying now...".format(exported_image_path,
                                                                                                 machine.id))
                 copy_promise = self.copy_image_to_machine(engine.name, exported_image_path)
-                copy_promise.then(None, lambda err: _failed_handler(engine.name))
                 copy_promise.wait()
+                if copy_promise.is_rejected:
+                    reject(copy_promise.reason)
+                    return
 
                 print("engine image {0} not loaded on worker {1}. loading now...".format(engine.name, machine.id))
                 load_promise = self.load_update_file(exported_image_path, engine.name)
-                load_promise.then(lambda res: resolve(res), lambda err: _failed_handler(engine.name))
+                load_promise.then(resolve, reject)
             except Exception as e:
                 reject(e)
 
@@ -717,24 +731,24 @@ class DockerMachineMachine(DockerMachine):
                 # print("Container {0} already pulled on machine {1}".format(engine.name, self.id))
                 continue
 
-            def _failed_handler(engine_name):
+            def _failed_handler(err, engine_name=engine.name):
                 failed.append(engine_name)
-                print("copy of engine {0} failed!".format(engine_name))
+                print("copy of engine {0} failed: {1}".format(engine_name, err))
 
             exported_image_path = "/tmp/multiav-update-{0}.tar".format(engine.container_name)
 
             # check if image is already copied to machine
-            promise = None
-            if "No such file or directory" in self.execute_command("ls {0}".format(exported_image_path)):
+            if not self.run_command("ls {0}".format(exported_image_path)).ok:
                 # file not on machine, copy and load
                 promise = ParallelPromise(
-                    lambda resolve, reject: _copy_load(self, resolve, reject, exported_image_path, engine))
+                    lambda resolve, reject, path=exported_image_path, engine=engine:
+                    _copy_load(self, resolve, reject, path, engine))
             else:
                 # file on machine: load
                 promise = self.load_update_file(exported_image_path, engine.name)
 
             # handle pull errors
-            promise.then(None, lambda engine_name: _failed_handler(engine_name))
+            promise.then(None, _failed_handler)
 
             # store promise in list
             promises[engine.name] = promise
@@ -745,7 +759,7 @@ class DockerMachineMachine(DockerMachine):
             promise.wait()
 
         if len(failed) != 0:
-            raise Exception(" ".join(str(failed)))
+            raise Exception("Could not copy engines: " + format_failed_engines(failed))
 
         print("All engines copied and loaded!")
 
@@ -764,6 +778,9 @@ class DockerMachineMachine(DockerMachine):
 
                 container = self._create_container(engine, run_now=False)
                 self._container_lock.writer_lock.release()
+                if container is None:
+                    raise Exception(
+                        "Could not create container with engine {0} on machine {1}".format(engine.name, self.id))
 
                 # dont' start container now, will be only used once and therefore started on scan
                 if not container.try_do_scan(file_path):
@@ -793,6 +810,9 @@ class DockerMachineMachine(DockerMachine):
                 # create a new container for scan
                 container = self._create_container(engine, run_now=False)
                 self._container_lock.writer_lock.release()
+                if container is None:
+                    raise Exception(
+                        "Could not create container with engine {0} on machine {1}".format(engine.name, self.id))
 
                 # start container outside the lock context
                 if not container.run():
@@ -808,6 +828,24 @@ class DockerMachineMachine(DockerMachine):
         finally:
             if self._container_lock.writer_lock._is_owned():
                 self._container_lock.writer_lock.release()
+
+
+CONTAINER_STARTUP_DELAY_SECONDS = 1
+
+
+def parse_running_containers(output):
+    """Parse `docker ps --format "{{.Image}},{{.Names}}"` output.
+
+    Returns e.g. [['malice/floss:latest', 'multiav-floss-...'], ...]
+    """
+    containers = []
+    for line in output.splitlines():
+        line = line.strip().strip('"')
+        if "," not in line:
+            continue
+        image, name = line.split(",", 1)
+        containers.append([image.strip(), name.strip()])
+    return containers
 
 
 class DockerContainer():
@@ -897,10 +935,10 @@ class DockerContainer():
                     cmd = cmd.replace("$BUILDARGS$", "".join(map(lambda kv: " --build-arg " + kv[0] + "=" + kv[1],
                                                                  self.engine.container_build_params.items())))
 
-                output = self.machine.execute_command(cmd)
+                result = self.machine.run_command(cmd)
 
-                if "Successfully built" not in output:
-                    print(output)
+                if not result.ok:
+                    print(result.output)
                     return False
 
                 print("Built container for plugin {0} successfully!".format(self.engine.container_name))
@@ -908,10 +946,10 @@ class DockerContainer():
                 print("pulling docker container malice/{0}".format(self.engine.container_name))
                 cmd = "docker pull malice/{0}".format(self.engine.container_name)
 
-                output = self.machine.execute_command(cmd)
+                result = self.machine.run_command(cmd)
 
-                if not ("Status: Downloaded newer image" in output or "Status: Image is up to date" in output):
-                    print(output)
+                if not result.ok:
+                    print(result.output)
                     return False
 
                 print("Pulled container for plugin {0} successfully!".format(self.engine.container_name))
@@ -924,14 +962,14 @@ class DockerContainer():
                     additional_file_name = os.path.basename(additional_file)
                     cmd = "docker-machine scp {0} {1}:{2}/{3}".format(additional_file, self.machine.id, dest_dir,
                                                                       additional_file_name)
-                    output = self.machine.execute_command(cmd, call_super=True)
+                    result = self.machine.run_command(cmd, call_super=True)
 
                     # check copy success
-                    if "scp: " in output:
+                    if not result.ok:
                         print("Container {0} copy additional file {2} to machine {1} FAILED!".format(self.engine.name,
                                                                                                      self.machine.id,
                                                                                                      additional_file))
-                        print(output)
+                        print(result.output)
                         return False
 
                     print("Copied file {0} for container {1} to machine {2} successfully!".format(additional_file_name,
@@ -1010,19 +1048,14 @@ class DockerContainer():
         with self.machine._images_lock[self.engine.name].reader_lock:
             cmd = self.get_run_web_command()
 
-            # start
-            try:
-                output = self.machine.execute_command(cmd)
-
-                if "Error" in output:
-                    raise Exception(output)
-
-                # give the container a sec to start
-                time.sleep(1)
-
-                return True
-            except Exception as e:
+            result = self.machine.run_command(cmd)
+            if not result.ok:
+                print("Could not start container {0}: {1}".format(self.id, result.output))
                 return False
+
+            # give the container a sec to start
+            time.sleep(CONTAINER_STARTUP_DELAY_SECONDS)
+            return True
 
     def remove(self):
         if len(self.scans) != 0:
@@ -1030,9 +1063,7 @@ class DockerContainer():
             return True
 
         cmd = "docker rm {0}".format(self.id)
-        output = self.machine.execute_command(cmd)
-
-        return self.engine.container_name in output
+        return self.machine.run_command(cmd).ok
 
     def is_pulled(self):
         # latest must always exist
@@ -1052,8 +1083,7 @@ class DockerContainer():
             return True
 
         cmd = "docker stop {0}".format(self.id)
-        output = self.machine.execute_command(cmd)
-        return self.id in output
+        return self.machine.run_command(cmd).ok
 
     def restart(self):
         if len(self.scans) != 0:
@@ -1153,6 +1183,9 @@ class DockerContainer():
         return ParallelPromise(lambda resolve, reject: update_wrapper_function(resolve, reject))
 
     def _update(self):
+        old_signature_version = new_signature_version = "-"
+        old_container_version = new_container_version = "-"
+        old_container_build_time = new_container_build_time = "-"
         try:
             # get old container version info
             old_signature_version = self.get_signature_version()
@@ -1172,34 +1205,26 @@ class DockerContainer():
                 new_container_version, new_container_build_time = self.get_container_version()
 
             if self.engine.update_command_supported:
-                # cleanup :old and :update image
-                try:
-                    '''cmd = "docker images malice/{0}:updated".format(self.engine.container_name)
-                    output = self.machine.execute_command(cmd)
-
-                    if self.engine.container_name in output:'''
-                    cmd = "docker rmi malice/{0}:updated malice/{0}:old".format(self.engine.container_name)
-                    output = self.machine.execute_command(cmd)
-                except Exception as e:
-                    print("[{0}] docker images / rmi exception {1}".format(self.engine.container_name, e))
-                    raise Exception("remove :old and :updated image failed")
+                # cleanup :old and :updated image (they may not exist, so the result is ignored)
+                cmd = "docker rmi malice/{0}:updated malice/{0}:old".format(self.engine.container_name)
+                self.machine.run_command(cmd)
 
                 # run new container to do the update
-                try:
-                    cmd = "docker run --name {0} malice/{1}:latest update".format(self.id, self.engine.container_name)
-                    output = self.machine.execute_command(cmd)
-                except Exception as e:
-                    print("[{0}] Docker run update command exception {1}".format(self.engine.container_name, e))
-                    raise Exception("create update container failed")
+                cmd = "docker run --name {0} malice/{1}:latest update".format(self.id, self.engine.container_name)
+                result = self.machine.run_command(cmd)
+                if not result.ok:
+                    print("[{0}] Docker run update command failed: {1}".format(self.engine.container_name,
+                                                                              result.output))
+                    self.remove()
+                    raise Exception("update command failed")
 
                 # save updated container as new image with tag updated
-                try:
-                    cmd = "docker commit {0} malice/{1}:updated".format(self.id, self.engine.container_name)
-                    self.machine.execute_command(cmd)
-                except Exception as e:
-                    print("[{0}] Docker commit exception {1}".format(self.engine.container_name, e))
+                cmd = "docker commit {0} malice/{1}:updated".format(self.id, self.engine.container_name)
+                result = self.machine.run_command(cmd)
+                if not result.ok:
+                    print("[{0}] Docker commit failed: {1}".format(self.engine.container_name, result.output))
                     self.remove()
-                    raise Exception("Commit :updated inage failed")
+                    raise Exception("Commit :updated image failed")
 
                 # remove the container used for updating
                 if not self.remove():

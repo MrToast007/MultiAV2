@@ -57,16 +57,21 @@
 #   * Analysis by AV engine speed.
 #
 
-import os
+import glob
 import json
+import os
 
 from enum import Enum
 from hashlib import sha1
 from tempfile import NamedTemporaryFile
-from multiprocessing import Process, Queue, cpu_count
 
 from multiav.multiactionpromise import MultiActionPromise
 from multiav.scannerstrategy import ScannerStrategy
+
+MALWARE_DIR = "/tmp/malware"
+SAMPLE_FILE_MODE = 0o664
+MIN_JSON_RESPONSE_LENGTH = len('{"0":0}')
+HASH_LOOKUP_MAX_ATTEMPTS = 3
 
 
 class OrderedEnum(Enum):
@@ -148,48 +153,36 @@ class CDockerAvScanner():
                 run_cmd = self.container.get_run_and_scan_command(filename)
                 response = self.container.machine.execute_command(run_cmd)
             else:
-                '''
-          e.g.
-          sudo docker cp /tmp/tmp_f5nzdm1 multiav-clamav-TEST:/malware/tmp_f5nzdm1 > /dev/null 2>&1;
-          sudo docker exec multiav-clamav-TEST /bin/avscan /malware/tmp_f5nzdm1;
-          sudo docker exec multiav-clamav-TEST rm /malware/tmp_f5nzdm1 > /dev/null 2>&1"
-          '''
-                copy_cmd = "docker cp {0} {1}:/malware/{2} > /dev/null 2>&1".format(path, self.container.id, filename)
-                scan_cmd = "docker exec {0} {2} --timeout {3} {1}".format(self.container.id, filename, self.binary_path,
-                                                                          self.scan_timeout)
-                cleanup_cmd = "docker exec {0} rm /malware/{1} > /dev/null 2>&1".format(self.container.id, filename)
+                response = self._scan_in_running_container(path, filename)
 
-                cmd = " && ".join([copy_cmd, scan_cmd, cleanup_cmd])
-                response = self.container.machine.execute_command(cmd)
-
-            # remove non json outputs (could be errors reported to stdout)
-            response_json = response[:]
-            if response_json[0] != "{":
-                response_json = response_json[response_json.find("{"):]
-            if response_json[-1] != "}":
-                response_json = response_json[:response_json.rfind("}") + 1]
-
-            # dont try to deserialize if empty result
-            if len(response_json) < len("{\"0\":0}"):
-                raise Exception("non json result: {0}".format(response))
-
-            response_obj = json.loads(response_json)
+            response_obj = json.loads(extract_json_object(response))
             return self._normalize_results(response_obj)
         except Exception as e:
-            print("[{0}] Container: {2} Exception in scan method: {1}".format(self.name, e, self.container.id))
-            try:
-                print(response)
-            except Exception as exc:
-                print("Exception:", exc)
-                pass
-            return {
-                "error": "{0}".format(e),
-                "infected": False,
-                "engine": "-",
-                "updated": "-",
-                "has_internet": self.container_requires_internet,
-                "speed": self.speed.name
-            }
+            container_id = self.container.id if self.container is not None else "-"
+            print("[{0}] Container: {2} Exception in scan method: {1}".format(self.name, e, container_id))
+            return self._error_result(e)
+
+    def _scan_in_running_container(self, path, filename):
+        # copy sample into the long running container, scan it and clean up again
+        machine = self.container.machine
+        container_path = "/malware/{0}".format(filename)
+        machine.execute_command("docker cp {0} {1}:{2}".format(path, self.container.id, container_path))
+        try:
+            scan_cmd = "docker exec {0} {1} --timeout {2} {3}".format(
+                self.container.id, self.binary_path, self.scan_timeout, filename)
+            return machine.execute_command(scan_cmd)
+        finally:
+            machine.execute_command("docker exec {0} rm -f {1}".format(self.container.id, container_path))
+
+    def _error_result(self, error):
+        return {
+            "error": "{0}".format(error),
+            "infected": False,
+            "engine": "-",
+            "updated": "-",
+            "has_internet": self.container_requires_internet,
+            "speed": self.speed.name
+        }
 
     def _normalize_results(self, response_obj):
         result = {}
@@ -225,39 +218,23 @@ class CDockerHashLookupService(CDockerAvScanner):
             # calculate hash
             filehash = sha1(buf).hexdigest()
 
-            # scan
+            # scan, retrying a few times as lookup services sometimes return empty responses
             cmd = self.container.get_run_and_scan_command("lookup {0}".format(filehash))
 
             response = ""
-            while len(response) < len("{\"0\":0}"):
+            for _attempt in range(HASH_LOOKUP_MAX_ATTEMPTS):
                 response = self.container.machine.execute_command(cmd)
-                if len(response) < len("{\"0\":0}"):
-                    print("[{0}] Scan response empty. trying again...".format(self.name))
+                if len(response.strip()) >= MIN_JSON_RESPONSE_LENGTH:
+                    break
+                print("[{0}] Scan response empty. trying again...".format(self.name))
 
-            # deserialize
-            if response[0] != "{":
-                # remove errors which could be in front of the json output
-                response = response[response.find("{"):]
-
-            response_obj = json.loads(response)
-
+            response_obj = json.loads(extract_json_object(response))
             return self._normalize_results(response_obj)
 
         except Exception as e:
-            print("[{0}] Container: {2} Exception in scan method: {1}".format(self.name, e, self.container.id))
-            try:
-                print(response)
-            except Exception as exc:
-                print(exc)
-                pass
-            return {
-                "error": "{0}".format(e),
-                "infected": False,
-                "engine": "-",
-                "updated": "-",
-                "has_internet": self.container_requires_internet,
-                "speed": self.speed.name
-            }
+            container_id = self.container.id if self.container is not None else "-"
+            print("[{0}] Container: {2} Exception in scan method: {1}".format(self.name, e, container_id))
+            return self._error_result(e)
 
 
 class CFileInfo(CDockerAvScanner):
@@ -289,16 +266,6 @@ class CFlossMalicePlugin(CDockerAvScanner):
         self.container_name = "floss"
         self.binary_path = "/bin/flscan"
         self.update_command_supported = False
-
-
-# Update and download servers not reachable anymore :/
-'''class CZonerMalicePlugin(CDockerAvScanner):
-  def __init__(self, cfg_parser):
-    CDockerAvScanner.__init__(self, cfg_parser, "Zoner")
-    self.speed = AV_SPEED.FAST
-    self.plugin_type = PLUGIN_TYPE.AV
-    self.container_name = "zoner"
-    self.container_enviroment_variables["ZONE_KEY"] = cfg_parser.get(self.name, "LICENSE_KEY")'''
 
 
 class CWindowsDefenderMalicePlugin(CDockerAvScanner):
@@ -484,7 +451,6 @@ class CMultiAV:
                         CNationalSoftwareReferenceLibraryMalicePlugin, CPEScanMalicePlugin,
                         CFlossMalicePlugin, CIkarusMalicePlugin, CAviraMalicePlugin]
 
-        self.processes = cpu_count()
         self.parser = config_parser
 
         # set scanner strategy
@@ -493,51 +459,17 @@ class CMultiAV:
         else:
             raise InvalidScannerStrategyException("error invalid strategy")
 
-        # make sure /tmp/malware exists
-        if "No such file or directory" in self.scanner_strategy._execute_command("ls /tmp/malware"):
-            self.scanner_strategy._execute_command("mkdir /tmp/malware")
-        else:
-            # cleanup if existing
-            self.scanner_strategy._execute_command("rm /tmp/malware/*")
+        # make sure the sample directory exists and is empty
+        os.makedirs(MALWARE_DIR, exist_ok=True)
+        for leftover in glob.glob(os.path.join(MALWARE_DIR, "*")):
+            if os.path.isfile(leftover):
+                os.unlink(leftover)
 
         # startup checks
         self.scanner_strategy.startup(self.engines)
 
-    def exec_func_multi_processes(self, object_list, func, args=None):
-        q = Queue()
-        objects = object_list
-        running = []
-        results = {}
-
-        while len(objects) > 0 or len(running) > 0:
-            if len(objects) > 0 and len(running) < self.processes:
-                obj = objects.pop()
-
-                args_combined = (obj, results, q)
-                if args is not None:
-                    args_combined += args
-
-                p = Process(target=func, args=args_combined)
-                p.start()
-                running.append(p)
-
-            # check if processes is still running
-            newrunning = []
-            for p in list(running):
-                p.join(0.1)
-                if p.is_alive():
-                    newrunning.append(p)
-            running = newrunning
-
-        results = {}
-        print("update dict from queue...")
-        while not q.empty():
-            results.update(q.get())
-
-        print("update dict from queue complete!")
-        return results
-
-    def scan(self, path, max_speed=AV_SPEED.ALL, allow_internet=False, event_handlers=dict()):
+    def scan(self, path, max_speed=AV_SPEED.ALL, allow_internet=False, event_handlers=None):
+        event_handlers = event_handlers or {}
         if not os.path.exists(path):
             raise Exception("Path not found")
 
@@ -573,20 +505,19 @@ class CMultiAV:
         if len(event_handlers) != 0:
             for event, handlers in event_handlers.items():
                 for handler in handlers:
-                    scan_promise.then(
-                        lambda res: self.scanner_strategy.unsubscribe_event_handler(event, path, handler),
-                        lambda res: self.scanner_strategy.unsubscribe_event_handler(event, path, handler)
-                    )
+                    def unsubscribe(_res, event=event, handler=handler):
+                        self.scanner_strategy.unsubscribe_event_handler(event, path, handler)
+
+                    scan_promise.then(unsubscribe, unsubscribe)
 
         return scan_promise
 
-    def scan_buffer(self, buf, max_speed=AV_SPEED.ALL, allow_internet=False, event_handlers=dict()):
-        f = NamedTemporaryFile(delete=False, dir="/tmp/malware")
-        f.write(buf)
-        f.close()
+    def scan_buffer(self, buf, max_speed=AV_SPEED.ALL, allow_internet=False, event_handlers=None):
+        with NamedTemporaryFile(delete=False, dir=MALWARE_DIR) as f:
+            f.write(buf)
 
         fname = f.name
-        os.chmod(f.name, 436)
+        os.chmod(fname, SAMPLE_FILE_MODE)
 
         scan_promise = self.scan(fname, max_speed, allow_internet, event_handlers)
 
@@ -599,9 +530,10 @@ class CMultiAV:
         return scan_promise
 
     def _unlink_temporary_file(self, fname):
-        print("unlinking file")
-        os.unlink(fname)
-        print("unlinking complete")
+        try:
+            os.unlink(fname)
+        except FileNotFoundError:
+            pass
 
     def get_scanners_state(self):
         scanners = {}
@@ -622,12 +554,8 @@ class CMultiAV:
             if engine.is_disabled():
                 continue
 
-            containers = self.scanner_strategy.find_containers_by_engine(engine)
-
-            signature_version = containers[0].get_signature_version() if len(containers) != 0 else "-"
-
             scanners[engine.name] = {
-                'signature_version': signature_version,
+                'signature_version': self.scanner_strategy.get_signature_version(engine),
                 'plugin_type': engine.plugin_type,
                 'has_internet': engine.container_requires_internet
             }
@@ -636,3 +564,15 @@ class CMultiAV:
 
     def update(self):
         return self.scanner_strategy.update()
+
+
+def extract_json_object(output):
+    """Return the JSON object embedded in a plugin's output.
+
+    Plugins sometimes print warnings before or after their JSON report.
+    """
+    start = output.find("{")
+    end = output.rfind("}")
+    if start == -1 or end == -1 or end - start + 1 < MIN_JSON_RESPONSE_LENGTH:
+        raise ValueError("non json result: {0}".format(output.strip()[:500]))
+    return output[start:end + 1]

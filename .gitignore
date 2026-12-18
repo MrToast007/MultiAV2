@@ -44,3 +44,8 @@ docs/_build
 .vscode/
 multiav/multiav.db.scans-d2
 multiav/multiav.db
+
+# Virtual environments and tooling
+.venv/
+.pytest_cache/
+.ruff_cache/

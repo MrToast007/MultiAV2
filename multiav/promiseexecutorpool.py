@@ -1,9 +1,11 @@
-import threading
 import json
+import threading
+from queue import Empty, Queue
 
-from rwlock import RWLock
 from promise import Promise
-from queue import Queue
+from rwlock import RWLock
+
+TASK_POLL_TIMEOUT_SECONDS = 1
 
 
 class PromiseExecutorPool:
@@ -19,22 +21,6 @@ class PromiseExecutorPool:
         with self._worker_lock.writer_lock:
             for _ in range(num_threads):
                 self.workers.append(Worker(self.tasks, self._stop_worker_callback))
-
-    '''def find_workers_to_remove(self):
-        with self._worker_lock.reader_lock:
-            with self._tasks_lock.reader_lock:
-                queue_size= self.get_queue_size()
-                if queue_size >= self.get_worker_amount():
-                    return []
-
-                idle_workers = list(filter(lambda w: not w.working, self.workers))
-                total_idle_workers = len(idle_workers)
-                max_removalble_workers = self.get_worker_amount() - self.min_threads
-
-                if total_idle_workers <= max_removalble_workers:
-                    return idle_workers[:total_idle_workers]
-
-                return idle_workers[:max_removalble_workers]'''
 
     def add_worker(self, amount=1):
         if amount <= 0:
@@ -123,7 +109,10 @@ class Worker(threading.Thread):
     def run(self):
         while True:
             try:
-                resolve, reject, func, args, kargs = self.tasks.get(False, 1)
+                try:
+                    resolve, reject, func, args, kargs = self.tasks.get(block=True, timeout=TASK_POLL_TIMEOUT_SECONDS)
+                except Empty:
+                    continue
 
                 with self._lock.writer_lock:
                     self.working = True
@@ -144,8 +133,7 @@ class Worker(threading.Thread):
                     # Mark this task as done, whether the promise is rejected or resolved
                     self.tasks.task_done()
             except Exception as e:
-                print(e)
-                pass
+                print("worker error: {0}".format(e))
             finally:
                 with self._lock.reader_lock:
                     if self.marked_for_removal:

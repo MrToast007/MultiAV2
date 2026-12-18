@@ -1,23 +1,24 @@
+import base64
+import binascii
 import datetime
+import json
 import os
 import sys
 import time
 import traceback
-import web
-import json
-import base64
-
 from hashlib import md5, sha1, sha256
 from multiprocessing import cpu_count
+
+import web
 from rwlock import RWLock
+
 from multiav.core import AV_SPEED, PLUGIN_TYPE, CMultiAV
 from multiav.enumencoder import EnumEncoder
-from multiav.exceptions import (CreateNetworkException, PullPluginException,
-                                StartPluginException)
+from multiav.exceptions import CreateNetworkException, PullPluginException, StartPluginException
+from multiav.reporting import (build_pagination, convert_result_rows_to_ui_datastructure, csv_cell, parse_bool,
+                               plugin_type_to_string, result_has_error)
 from multiav.safeconfigparserextended import SafeConfigParserExtended
-from multiav.scannerstrategy import (AutoScaleDockerStrategy,
-                                     LocalLimitDockerStrategy,
-                                     LocalNoLimitDockerStrategy)
+from multiav.scannerstrategy import AutoScaleDockerStrategy, LocalLimitDockerStrategy, LocalNoLimitDockerStrategy
 
 urls = (
     # web pages
@@ -36,14 +37,22 @@ urls = (
 )
 
 app = web.application(urls, globals())
-ROOT_PATH = os.path.dirname(__file__)
+ROOT_PATH = os.path.dirname(os.path.abspath(__file__))
 CURRENT_PATH = os.getcwd()
-TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), 'templates')
+TEMPLATE_PATH = os.path.join(ROOT_PATH, 'templates')
+DEFAULT_PAGE_LIMIT = 20
+MAX_PAGE_LIMIT = 500
+
+# web.py serves /static from the current working directory: check before doing any expensive docker work
+if not os.path.isdir(os.path.join(CURRENT_PATH, 'static')):
+    raise Exception('runserver.py must be run in the directory {0}'.format(ROOT_PATH))
 
 # -----------------------------------------------------------------------
 # MultiAV Instance
 try:
-    config_name = "config.cfg"
+    config_name = os.environ.get("MULTIAV_CONFIG", "config.cfg")
+    if not os.path.isfile(config_name):
+        raise FileNotFoundError("Config file {0} not found".format(os.path.abspath(config_name)))
 
     # initialize config parser
     parser = SafeConfigParserExtended()
@@ -64,41 +73,45 @@ try:
     ENABLED_SCANNERS = CAV.get_scanners_state()
 except PullPluginException as e:
     print(e)
-    exit(2)
+    sys.exit(2)
 except StartPluginException as e:
     print(e)
-    exit(3)
+    sys.exit(3)
 except CreateNetworkException as e:
     print(e)
-    exit(4)
-
-if not os.path.isdir(os.path.join(CURRENT_PATH, 'static')):
-    raise Exception('runserver.py must be run in the directory {0}'.format(ROOT_PATH))
+    sys.exit(4)
 
 
 # -----------------------------------------------------------------------
-class Singleton(type):
-    _instances = {}
+_shared_db = None
+_shared_db_lock = RWLock()
+_reports_lock = RWLock()
 
-    def __call__(cls, *args, **kwargs):
-        if cls not in cls._instances:
-            cls._instances[cls] = super(Singleton, cls).__call__(*args, **kwargs)
-        return cls._instances[cls]
+
+def _get_shared_database(cfg_parser):
+    """Create the database handle (and schema) once; web.py keeps one connection per thread."""
+    global _shared_db
+    with _shared_db_lock.writer_lock:
+        if _shared_db is None:
+            db = web.database(
+                dbn=cfg_parser.gets("MULTIAV", "DATABASE_PLUGIN", "postgres"),
+                db=cfg_parser.gets("MULTIAV", "DATABASE_NAME", "default-db"),
+                user=cfg_parser.gets("MULTIAV", "DATABASE_USER", "default-user"),
+                pw=cfg_parser.gets("MULTIAV", "DATABASE_PASSWORD", "default-pass"),
+                host=cfg_parser.gets("MULTIAV", "DATABASE_HOST", "localhost"),
+                port=int(cfg_parser.gets("MULTIAV", "DATABASE_PORT", 5432)))
+            db.printing = False
+            CDbSamples.create_schema_on(db)
+            _shared_db = db
+        return _shared_db
 
 
 # -----------------------------------------------------------------------
 class CDbSamples:
     def __init__(self, cfg_parser=parser):
         self.cfg_parser = cfg_parser
-        self.plugin = self.cfg_parser.gets("MULTIAV", "DATABASE_PLUGIN", "postgres")
-        self.name = self.cfg_parser.gets("MULTIAV", "DATABASE_NAME", "default-db")
-        self.user = self.cfg_parser.gets("MULTIAV", "DATABASE_USER", "default-user")
-        self.passwd = self.cfg_parser.gets("MULTIAV", "DATABASE_PASSWORD", "default-pass")
-        self.host = self.cfg_parser.gets("MULTIAV", "DATABASE_HOST", "localhost")
-        self.db = web.database(dbn=self.plugin, db=self.name, user=self.user, pw=self.passwd, host=self.host)
-        self.db.printing = False
-        self.create_schema()
-        self.reports_lock = RWLock()
+        self.db = _get_shared_database(cfg_parser)
+        self.reports_lock = _reports_lock
 
     def __enter__(self):
         return self
@@ -106,24 +119,25 @@ class CDbSamples:
     def __exit__(self, exc_type, exc_value, traceback):
         self.db._unload_context(self.db._getctx())
 
-    def create_schema(self):
-        with self.db.transaction():
+    @staticmethod
+    def create_schema_on(db):
+        with db.transaction():
             try:
-                self.db.query("""create table if not exists samples(
+                db.query("""create table if not exists samples(
                                                 id SERIAL NOT NULL primary key,
                                                 name text,
                                                 md5 text unique,
                                                 sha1 text unique,
                                                 sha256 text unique,
                                                 size text)""")
-                self.db.query("""create table if not exists reports(
+                db.query("""create table if not exists reports(
                                                 id SERIAL NOT NULL primary key,
                                                 sample_id integer,
                                                 infected integer,
                                                 start_date text,
                                                 end_date text,
                                                 FOREIGN KEY(sample_id) REFERENCES samples(id) ON DELETE CASCADE)""")
-                self.db.query("""create table if not exists scanners(
+                db.query("""create table if not exists scanners(
                                                 id SERIAL NOT NULL primary key,
                                                 name text,
                                                 plugin_type integer,
@@ -131,7 +145,7 @@ class CDbSamples:
                                                 engine_version text,
                                                 has_internet integer,
                                                 speed text)""")
-                self.db.query("""create table if not exists results(
+                db.query("""create table if not exists results(
                                                 id SERIAL NOT NULL primary key,
                                                 report_id integer,
                                                 scanner_id integer,
@@ -141,29 +155,13 @@ class CDbSamples:
                                                 FOREIGN KEY(report_id) REFERENCES reports(id) ON DELETE CASCADE,
                                                 FOREIGN KEY(scanner_id) REFERENCES scanners(id) ON DELETE CASCADE)""")
             except Exception as err1:
-                print("Error:", sys.exc_info())[1]
                 print("Database schema creation failed:", err1)
+                raise
 
     def finish_sample_report(self, report_id):
         with self.reports_lock.writer_lock:
             try:
                 with self.db.transaction():
-                    '''where = 'report_id like $report_id'
-          rows = self.db.select("results", where=where, vars={'report_id': report_id}).list()
-
-          # calculate infected percentage
-          result_clean = 0
-          for row in rows:
-            result = json.loads(row['result'])
-            if not result["infected"]:
-              result_clean += 1
-
-          if result_clean == 0:
-            infected = 0
-          else:
-            infected = ( result_clean / len(rows) ) * 100
-          print("webapi: finish_sample_report infected: {0}%".format(infected))'''
-
                     where = 'id = $report_id'
                     self.db.update("reports", vars={'report_id': report_id}, where=where, end_date=time.asctime())
             except Exception as e:
@@ -400,6 +398,7 @@ class CDbSamples:
 
         # store data
         where = 'name = $name'
+        updated_rows = 0
 
         try:
             with self.db.transaction():
@@ -431,150 +430,19 @@ class CDbSamples:
 
 
 # -----------------------------------------------------------------------
-def convert_result_rows_to_ui_datastructure(rows):
-    result_array = []
-    for scan_result in rows:
-        # calculate additionally used data and setup result object
-        result = {
-            "start_date": datetime.datetime.strptime(scan_result['start_date'], '%a %b %d %H:%M:%S %Y')
-            if scan_result['start_date'] is not None else None,
-            "end_date": datetime.datetime.strptime(scan_result['end_date'], '%a %b %d %H:%M:%S %Y')
-            if scan_result['end_date'] is not None else None,
-            "hashes": {
-                "md5": scan_result['md5'],
-                "sha1": scan_result['sha1'],
-                "sha256": scan_result['sha256']
-            },
-            "file": {
-                "name": scan_result['name'],
-                "size": scan_result['size'],
-            },
-            "statistics": {
-                "engine_count": 0,
-                "engine_detected_count": 0
-            }
-        }
-
-        for plugin_type in PLUGIN_TYPE:
-            result[plugin_type] = {}
-
-        # sort results by plugin_type
-        for res_obj in scan_result['result']:
-            # store result
-            plugin_type = PLUGIN_TYPE(res_obj["plugin_type"])
-            result[plugin_type][res_obj["name"]] = res_obj
-
-            if plugin_type == PLUGIN_TYPE.AV:
-                # update statistics
-                has_error, error = result_has_error(res_obj)
-                if not has_error:
-                    result["statistics"]["engine_count"] += 1
-
-                    if res_obj["infected"]:
-                        result["statistics"]["engine_detected_count"] += 1
-
-        if result["statistics"]["engine_count"] != 0:
-            result["statistics"]["infected"] = int(float(result["statistics"]["engine_detected_count"]) / float(
-                result["statistics"]["engine_count"]) * 100)
-        else:
-            result["statistics"]["infected"] = 0
-        result_array.append(result)
-
-    return result_array
-
-
-def plugin_type_to_string(plugin_type):
-    return PLUGIN_TYPE(plugin_type).name.lower()
-
-
-def result_has_error(result):
-    if "error" not in result:
-        return False, None
-
-    if result["error"] == "":
-        return False, None
-
-    return True, result["error"]
-
-
-# -----------------------------------------------------------------------
 class last:
     def GET(self):
         try:
-            i = web.input()
-            if 'limit' in i:
-                limit = int(i['limit'])
-            else:
-                limit = 20
-
-            if 'page' in i:
-                page = int(i['page']) - 1
-                if page < 0:
-                    page = 0
-            else:
-                page = 0
+            i = web.input(limit=str(DEFAULT_PAGE_LIMIT), page="1")
+            limit = min(max(int(i['limit']), 1), MAX_PAGE_LIMIT)
+            page = max(int(i['page']) - 1, 0)
 
             with CDbSamples() as db:
                 rows = db.last_samples(limit, page)
+                total_reports_count = db.count_reports()
 
             result_array = convert_result_rows_to_ui_datastructure(rows)
-
-            # calculate the pagination stuff
-            total_reports_count = db.count_reports()
-            total_pages = int(total_reports_count / limit)
-
-            nextpage = page + 1
-            if nextpage > total_pages:
-                nextpage = total_pages
-                print(nextpage)
-
-            pagination = {
-                "backpage": 0,
-                "backpage_disabled": False,
-                "currentpage": page + 1,
-                "nextpage": nextpage + 1,
-                "nextpage_disabled": False
-            }
-
-            pagenumbers = {0}
-            if page > 1:
-                pagenumbers.add(page)
-
-            if total_pages > 1 and total_pages != page + 1:
-                pagenumbers.add(total_pages - 1)
-            else:
-                pagination["nextpage_disabled"] = True
-
-            # show next 2 page numbers
-            max_pages_to_add = 2
-            added_pages = 0
-            for i in range(page, total_pages):
-                if added_pages > max_pages_to_add:
-                    break
-                pagenumbers.add(i)
-                added_pages += 1
-
-            # show last 2 page numbers
-            added_pages = 0
-            for i in range(page - max_pages_to_add, page):
-                if added_pages > max_pages_to_add:
-                    break
-
-                if i <= 0:
-                    continue
-
-                pagenumbers.add(i)
-                added_pages += 1
-
-            # increase all added numbers by one => ui => page 0 = page 1
-            pagination["pages"] = sorted(map(lambda page: page + 1, pagenumbers))
-
-            if page + 1 == 1:
-                pagination["backpage"] = 1
-                pagination["backpage_disabled"] = True
-            else:
-                # page + 1 - 1 = page
-                pagination["backpage"] = page
+            pagination = build_pagination(page, limit, total_reports_count)
 
             render = web.template.render(TEMPLATE_PATH, globals={
                 "type": type,
@@ -584,8 +452,9 @@ class last:
                 "PLUGIN_TYPE": PLUGIN_TYPE})
             return render.last(result_array, pagination)
         except Exception as exc:
-            # return '{exception: {0}}'.format(exc)
-            return str({'exception': exc})
+            traceback.print_exc()
+            render = web.template.render(TEMPLATE_PATH)
+            return render.error("Could not load the last reports: {0}".format(exc))
 
 
 # -----------------------------------------------------------------------
@@ -700,8 +569,8 @@ class export_csv:
 
             elif i["l"] is not None and i["p"] is not None:
                 print("limited search")
-                limit = int(i["l"])
-                page = int(i["p"])
+                limit = min(max(int(i["l"]), 1), MAX_PAGE_LIMIT)
+                page = max(int(i["p"]) - 1, 0)  # the UI uses 1 based page numbers
                 rows = db.last_samples(limit, page)
                 data += self.process_query_result(rows, headers)
 
@@ -722,18 +591,12 @@ class export_csv:
         for report in data:
             row = []
             for key in headers:
-                if key in report:
-                    row.append(report[key])
-                else:
-                    row.append('n/a')
+                row.append(report.get(key, 'n/a'))
 
             for key in engines:
-                if key in report:
-                    row.append(report[key])
-                else:
-                    row.append('not scanned')
+                row.append(report.get(key, 'not scanned'))
 
-            csv.append(';'.join(row))
+            csv.append(';'.join(csv_cell(value) for value in row))
 
         web.header('Content-Type', 'text/csv')
         web.header('Content-disposition', 'attachment; filename=multi-av-export.csv')
@@ -748,7 +611,7 @@ class index:
             db_scanners = db.get_scanners().list()
 
         for scanner in db_scanners:
-            scanner["enabled"] = ENABLED_SCANNERS[scanner.name]
+            scanner["enabled"] = ENABLED_SCANNERS.get(scanner.name, False)
             scanner["speed"] = AV_SPEED(int(scanner["speed"])).name.lower().capitalize()
             scanner["plugin_type"] = PLUGIN_TYPE(int(scanner["plugin_type"])).name.lower().capitalize()
 
@@ -781,7 +644,7 @@ class api_manage_sample:
             print("webapi: returning report for id {0}".format(sample_id))
 
             web.header("Content-Type", "application/json")
-            return json.dumps(result[0])
+            return json.dumps(result[0], cls=EnumEncoder)
         except Exception as e:
             raise web.HTTPError(status="400 Bad Request", headers={"Content-Type": "application/json"},
                                 data=json.dumps({
@@ -807,77 +670,23 @@ class api_sample:
     def POST(self):
         try:
             request_data = json.loads(web.data())
+            if not isinstance(request_data, dict):
+                raise ValueError("request body must be a json object")
 
-            # get request data
-            if "minspeed" not in request_data:
-                raise Exception("missing parameter: minspeed")
+            for parameter in ("minspeed", "allow_internet", "sample", "sample_name"):
+                if parameter not in request_data:
+                    raise ValueError("missing parameter: {0}".format(parameter))
 
-            minspeed = request_data["minspeed"]
-            av_min_speed = AV_SPEED(int(minspeed))
+            av_min_speed = AV_SPEED(int(request_data["minspeed"]))
+            av_allow_internet = parse_bool(request_data["allow_internet"])
 
-            if "allow_internet" not in request_data:
-                raise Exception("missing parameter: allow_internet")
+            try:
+                buf = base64.b64decode(request_data["sample"], validate=True)
+            except (binascii.Error, ValueError) as err:
+                raise ValueError("sample is not valid base64") from err
 
-            av_allow_internet = request_data["allow_internet"].lower() == "true"
-
-            if "sample" not in request_data:
-                raise Exception("missing parameter: sample")
-            if "sample_name" not in request_data:
-                raise Exception("missing parameter: sample_name")
-
-            buf = base64.b64decode(request_data["sample"])
-            filename = request_data["sample_name"]
-
-            # Setup the report (the json response)
-            report = {
-                "hashes": {
-                    "md5": md5(buf).hexdigest(),
-                    "sha1": sha1(buf).hexdigest(),
-                    "sha256": sha256(buf).hexdigest()
-                },
-                "file": {
-                    "name": filename,
-                    "size": len(buf),
-                }
-            }
-
-            # Persist report to db
-            print("webapi: starting insert")
-            with CDbSamples() as db:
-                report["id"] = db.create_sample_report(filename, buf)
-                print("webapi: insert complete")
-
-                # Queue the file scan
-                scan_promise = CAV.scan_buffer(
-                    buf,
-                    av_min_speed,
-                    av_allow_internet,
-                    {"pre": [lambda engine, filename: self.pre_scan_action(report["id"], engine, filename)]})
-
-                scan_promise.engine_then(
-                    lambda res: self.post_engine_scan_action(report["id"], res),
-                    lambda res: self.post_engine_scan_action(report["id"], res)
-                )
-                scan_promise.then(
-                    lambda res: self.post_scan_action(report["id"], res),
-                    lambda res: self.post_scan_action(report["id"], res)
-                )
-
-                print("webapi: scan queued")
-
-                # Create initial scan reports in db
-                for engine in scan_promise.get_scanning_engines():
-                    initial_scan_report = {
-                        'engine': '',
-                        'updated': '',
-                        'name': engine.name,
-                        'has_internet': engine.container_requires_internet,
-                        'infected': '',
-                        'result': '',
-                        'speed': engine.speed.value,
-                        'plugin_type': engine.plugin_type.value
-                    }
-                    db.add_scan_result(report["id"], initial_scan_report, queued=True, scanning=False)
+            filename = os.path.basename(str(request_data["sample_name"])) or "sample"
+            report = queue_sample_scan(filename, buf, av_min_speed, av_allow_internet)
 
             web.header("Content-Type", "application/json")
             return json.dumps(report, cls=EnumEncoder)
@@ -956,57 +765,111 @@ class api_sample:
 
 
 # -----------------------------------------------------------------------
-# Legacy non js upload via web form
+def queue_sample_scan(filename, buf, av_min_speed=AV_SPEED.ALL, av_allow_internet=False):
+    """Persist a sample, queue it for scanning and return the initial report."""
+    report = {
+        "hashes": {
+            "md5": md5(buf).hexdigest(),
+            "sha1": sha1(buf).hexdigest(),
+            "sha256": sha256(buf).hexdigest()
+        },
+        "file": {
+            "name": filename,
+            "size": len(buf),
+        }
+    }
+
+    handler = api_sample()
+    with CDbSamples() as db:
+        report["id"] = db.create_sample_report(filename, buf)
+        if report["id"] == -1:
+            raise Exception("could not store the sample in the database")
+
+        scan_promise = CAV.scan_buffer(
+            buf,
+            av_min_speed,
+            av_allow_internet,
+            {"pre": [lambda engine, filename: handler.pre_scan_action(report["id"], engine, filename)]})
+
+        scan_promise.engine_then(
+            lambda res: handler.post_engine_scan_action(report["id"], res),
+            lambda res: handler.post_engine_scan_action(report["id"], res)
+        )
+        scan_promise.then(
+            lambda res: handler.post_scan_action(report["id"], res),
+            lambda res: handler.post_scan_action(report["id"], res)
+        )
+
+        # Create initial scan reports in db
+        for engine in scan_promise.get_scanning_engines():
+            initial_scan_report = {
+                'engine': '',
+                'updated': '',
+                'name': engine.name,
+                'has_internet': engine.container_requires_internet,
+                'infected': '',
+                'result': '',
+                'speed': engine.speed.value,
+                'plugin_type': engine.plugin_type.value
+            }
+            db.add_scan_result(report["id"], initial_scan_report, queued=True, scanning=False)
+
+    print("webapi: scan of report {0} queued".format(report["id"]))
+    return report
+
+
+# -----------------------------------------------------------------------
+class api_scanner:
+    def GET(self):
+        try:
+            with CDbSamples() as db:
+                rows = db.get_scanners().list()
+
+            scanners = []
+            for row in rows:
+                scanners.append({
+                    "name": row["name"],
+                    "enabled": ENABLED_SCANNERS.get(row["name"], False),
+                    "plugin_type": PLUGIN_TYPE(int(row["plugin_type"])).name,
+                    "speed": AV_SPEED(int(row["speed"])).name,
+                    "has_internet": bool(row["has_internet"]),
+                    "signature_version": row["signature_version"],
+                    "engine_version": row["engine_version"],
+                })
+
+            web.header("Content-Type", "application/json")
+            return json.dumps(scanners)
+        except Exception as e:
+            raise web.HTTPError(status="500 Internal Server Error", headers={"Content-Type": "application/json"},
+                                data=json.dumps({"error": str(e)}))
+
+
+# -----------------------------------------------------------------------
+# Non js upload via web form (dropzone fallback)
 class upload:
     def POST(self):
         render = web.template.render(TEMPLATE_PATH)
 
         i = web.input(file_upload={})
-        if i["file_upload"] is None or i["file_upload"] == "":
+        file_upload = i["file_upload"]
+        filename = getattr(file_upload, "filename", None)
+        if not filename:
             return render.error("No file uploaded or invalid file.")
 
-        buf = i["file_upload"].value
-        filename = i["file_upload"].filename
+        buf = read_uploaded_file(file_upload)
+        report = queue_sample_scan(os.path.basename(filename), buf)
 
-        # Scan the file
-        scan_results = CAV.scan_buffer(buf)
+        raise web.seeother("/search?id={0}".format(report["id"]))
 
-        # Calculate the hashes
-        hashes = {
-            "md5": md5(buf).hexdigest(),
-            "sha1": sha1(buf).hexdigest(),
-            "sha256": sha256(buf).hexdigest()
-        }
 
-        # File properties
-        file_properties = {
-            "name": filename,
-            "size": len(buf)
-        }
-
-        # Persist results to db
-        with CDbSamples() as db:
-            report_id = db.create_sample_report(filename, buf)
-
-            # Update scanner db
-            for scanner_name in scan_results:
-                signature_version = scan_results[scanner_name]["updated"] if "updated" in scan_results[
-                    scanner_name] else "-"
-                engine_version = scan_results[scanner_name]["engine"] if "engine" in scan_results[scanner_name] else "-"
-                plugin_type = scan_results[scanner_name]["plugin_type"]
-                has_internet = scan_results[scanner_name]["has_inernet"]
-                speed = int(scan_results[scanner_name]["speed"])
-
-                db.update_scanner(
-                    name=scanner_name,
-                    plugin_type=plugin_type,
-                    has_internet=has_internet,
-                    speed=speed,
-                    signature_version=signature_version,
-                    engine_version=engine_version)
-
-        # And show the results
-        return render.results(report_id, scan_results, hashes, file_properties)
+def read_uploaded_file(file_upload):
+    raw = getattr(file_upload, "raw", None)
+    if isinstance(raw, bytes):
+        return raw
+    value = getattr(file_upload, "value", None)
+    if isinstance(value, bytes):
+        return value
+    return file_upload.file.read()
 
 
 # -----------------------------------------------------------------------
@@ -1043,12 +906,12 @@ class update:
             update_results['results'][result['container_name']] = result
 
             # update db if required
-            update_successs = result['updated'] != "error"
-            if update_successs:
+            update_success = not str(result['updated']).startswith("error")
+            if update_success:
                 plugin_type = result["plugin_type"]
                 has_internet = result["has_internet"]
                 signature_version = result["signature_version"]
-                engine_version = result["signature_version"] if "signature_version" in result else "-"
+                engine_version = result.get("container_version", "-")
                 speed = int(result["speed"].value)
 
                 with CDbSamples() as db:
@@ -1184,13 +1047,15 @@ class update:
             traceback.print_exc()
 
     def _initialize_update_data_structure(self):
-        update_results = {
+        update_results.clear()
+        update_results.update({
             "start_date": "-",
             "end_date": "-",
-            'is_auto_scale_strategy': False,
+            "is_auto_scale_strategy": False,
             "last_refresh": None,
+            "update_scan_lock": None,
             "results": dict()
-        }
+        })
 
     def POST(self):
         # check if update is already running / pending
@@ -1204,7 +1069,7 @@ class update:
         update_results['start_date'] = datetime.datetime.now()
         update_results['is_auto_scale_strategy'] = isinstance(CAV.scanner_strategy, AutoScaleDockerStrategy)
 
-        print("wabapi: starting update of all containers...")
+        print("webapi: starting update of all containers...")
         update_promise = CAV.update()
 
         if update_results['is_auto_scale_strategy']:
@@ -1334,8 +1199,6 @@ class update:
                     'has_internet': engine.container_requires_internet,
                     'speed': engine.speed
                 }
-
-            print(update_results)
 
         return self.GET()
 

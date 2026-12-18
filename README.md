@@ -12,6 +12,50 @@ Combine the awesome approaches of blacktop's av docker plugins with joxeankoret'
 - [REST API Documentation](https://github.com/sakkiii/MultiAV2/wiki/REST-API)
 - [MultiAV2 in Action](https://github.com/sakkiii/MultiAV2/wiki/MultiAV2-in-Action)
 
+## Quick start
+
+Requirements: Linux host, Python 3.10+, Docker (current user in the `docker` group) and PostgreSQL.
+
+```bash
+git clone https://github.com/MrToast007/MultiAV2 && cd MultiAV2
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e .
+
+# local PostgreSQL matching the defaults in multiav/config.cfg
+docker compose up -d db
+
+# pulls the plugin images on first start, then serves http://localhost:8080
+python multiav/scripts/runserver.py 8080
+```
+
+Configuration lives in `multiav/config.cfg` (or point `MULTIAV_CONFIG` to your own file).
+Every option can be overridden with an environment variable, which is the recommended way to pass secrets:
+
+| Option | Environment variable |
+| --- | --- |
+| `[MULTIAV] DATABASE_PASSWORD` | `MULTIAV_DATABASE_PASSWORD` |
+| `[MULTIAV] DATABASE_HOST` / `DATABASE_PORT` | `MULTIAV_DATABASE_HOST` / `MULTIAV_DATABASE_PORT` |
+| `[VirusTotal] API_KEY` | `MULTIAV_VIRUSTOTAL_API_KEY` |
+| `[BitDefender] LICENSE_KEY` | `MULTIAV_BITDEFENDER_LICENSE_KEY` |
+
+REST API: `POST /api/v1/sample` (JSON: `sample` base64, `sample_name`, `minspeed`, `allow_internet`),
+`GET /api/v1/sample/<report id>`, `GET /api/v1/sample` and `GET /api/v1/scanner`.
+
+### Development
+
+```bash
+pip install -e ".[dev]"
+ruff check .
+pytest
+```
+
+### Known limitations
+
+* The [malice plugin images](https://hub.docker.com/u/malice) were last published in 2019 and are no longer maintained.
+  Several vendor update servers behind them are offline, so "Update plugins" can fail for some engines.
+* The auto-scale strategy relies on `docker-machine`, which Docker archived in 2021. It still works with
+  [GitLab's maintained fork](https://gitlab.com/gitlab-org/ci-cd/docker-machine), but needs a driver for your provider.
+
 ## Key Features
 
 * **Quick installation** - No AV installation required, everything is handled by MultiAV2 and is powered by docker containers

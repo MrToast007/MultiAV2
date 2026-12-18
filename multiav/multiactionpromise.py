@@ -32,10 +32,9 @@ class MultiActionPromise(Promise):
         if isinstance(engine, str):
             return self._engine_name_lookup[engine]
         else:
-            return self._engine_name_lookup[engine.name]
+            return self._engine_name_lookup[engine.container_name]
 
     def engine_then(self, did_fulfill=None, did_reject=None):
-        # print(self._engine_promises)
         for engine, engine_promise in self._engine_promises.items():
             engine_promise.then(did_fulfill, did_reject)
 

@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multiav"
+version = "0.2.0"
+description = "Multi antivirus scanner with a web UI and JSON API, powered by malice docker plugins"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Sakkiii" }, { name = "Joxean Koret" }]
+requires-python = ">=3.10"
+dependencies = [
+    "web.py>=0.76",
+    "rwlock==0.0.7",
+    "promise==2.3",
+    "requests>=2.32",
+    "psycopg2-binary>=2.9.9",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[project.urls]
+Homepage = "https://github.com/MrToast007/MultiAV2"
+
+[tool.setuptools]
+packages = ["multiav"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+multiav = ["config.cfg", "seccomp.json", "templates/*.html", "static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 127
+target-version = "py310"
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "F401", "F841"]

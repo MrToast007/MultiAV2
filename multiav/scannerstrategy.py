@@ -1,23 +1,24 @@
-import threading
-import json
-import os
-import time
-import math
-import random
 import datetime
+import glob
+import itertools
+import json
+import math
+import os
+import random
+import shutil
+import threading
+import time
 import traceback
-
-from functools import reduce
-from rwlock import RWLock
-from promise import Promise
-from subprocess import check_output, CalledProcessError, STDOUT
 from threading import Event
+
+from promise import Promise
+from rwlock import RWLock
 
 from multiav.exceptions import CreateDockerMachineMachineException, StopDockerMachineMachineException
 from multiav.multiactionpromise import MultiActionPromise
 from multiav.promiseexecutorpool import PromiseExecutorPool
 from multiav.parallelpromise import ParallelPromise
-from multiav.dockerabstraction import LocalDynamicDockerMachine, DockerMachineMachine, DockerMachine
+from multiav.dockerabstraction import DockerMachine, DockerMachineMachine, LocalDynamicDockerMachine, run_local_command
 
 
 # -----------------------------------------------------------------------
@@ -42,14 +43,14 @@ class ScannerStrategy:
             raise Exception("Please install docker! MultiAV won't work without it!")
 
         if not self._is_docker_accessible():
-            raise Exception("Docker not accessible by current user. Please run the tool as root.")
+            raise Exception("Docker is not running or not accessible by the current user. "
+                            "Start the docker daemon and add your user to the 'docker' group (or run as root).")
 
     def _is_docker_installed(self):
-        # e.g: docker: /usr/bin/docker /etc/docker /usr/share/docker.io /usr/share/man/man1/docker.1.gz
-        return len(self._execute_command("whereis docker").split("docker")) > 2
+        return shutil.which("docker") is not None
 
     def _is_docker_accessible(self):
-        return not ("Got permission denied" in self._execute_command("docker ps"))
+        return run_local_command("docker info").ok
 
     def _add_scan_time(self, scan_time):
         with self._scan_time_lock.writer_lock:
@@ -133,15 +134,16 @@ class ScannerStrategy:
                 handler(*args, **kargs)
 
     def on(self, event, file_to_scan, handler):
-        if event in self._event_subscribers and file_to_scan in self._event_subscribers[event]:
-            self._event_subscribers[event][file_to_scan].append(handler)
-        else:
-            self._event_subscribers[event] = {file_to_scan: [handler]}
-            # print(self._event_subscribers)
+        self._event_subscribers.setdefault(event, {}).setdefault(file_to_scan, []).append(handler)
 
     def unsubscribe_event_handler(self, event, file_to_scan, handler):
-        if event in self._event_subscribers and file_to_scan in self._event_subscribers[event]:
-            self._event_subscribers[event][file_to_scan].remove(handler)
+        handlers = self._event_subscribers.get(event, {}).get(file_to_scan)
+        if handlers is None:
+            return
+        if handler in handlers:
+            handlers.remove(handler)
+        if len(handlers) == 0:
+            del self._event_subscribers[event][file_to_scan]
 
     def _pre_scan(self, engine, file_to_scan):
         self._rise_event("pre", file_to_scan, engine, file_to_scan)
@@ -170,13 +172,8 @@ class ScannerStrategy:
         self._startup()
 
     def _execute_command(self, command, shell=False):
-        try:
-            print("--execute command: {0}".format(command))
-            output = check_output(command.split(" "), shell=shell, stderr=STDOUT)
-        except CalledProcessError as e:
-            output = e.output
-
-        return str(output.decode("utf-8"))
+        print("--execute command: {0}".format(command))
+        return run_local_command(command, shell=shell).output
 
     def _startup(self):
         # abstract
@@ -496,8 +493,7 @@ class AutoScaleDockerStrategy(ScannerStrategy):
                 "Docker-machine is not installed. Please install docker-machine to allow auto-scale to work")
 
     def _is_docker_machine_installed(self):
-        # e.g. docker-machine: /usr/local/bin/docker-machine
-        return len(self._execute_command("whereis docker-machine").split("docker-machine")) > 2
+        return shutil.which("docker-machine") is not None
 
     def _add_machine_startup_time(self, time):
         with self._machine_startup_time_lock.writer_lock:
@@ -520,7 +516,9 @@ class AutoScaleDockerStrategy(ScannerStrategy):
     def _startup(self):
         # remove /tmp/multiav-* directories (cleanup)
         print("cleaning up /tmp/multiav-* directories...")
-        self._execute_command("rm -fr /tmp/multiav-*")
+        for leftover in glob.glob("/tmp/multiav-*"):
+            if os.path.isdir(leftover):
+                shutil.rmtree(leftover, ignore_errors=True)
 
         # check images on manager
         manager_machine = DockerMachine(cfg_parser=self.cfg_parser, engine_classes=self.engine_classes,
@@ -614,9 +612,10 @@ class AutoScaleDockerStrategy(ScannerStrategy):
 
     def _create_machine_async(self, never_shutdown=False):
         def promise_function(resolve, reject, never_shutdown):
-            machine, startup_time = self._create_machine(never_shutdown)
+            machine, _startup_time = self._create_machine(never_shutdown)
             if machine is None:
-                reject(CreateDockerMachineMachineException())
+                reject(CreateDockerMachineMachineException("could not create machine"))
+                return
 
             resolve(machine)
 
@@ -625,13 +624,13 @@ class AutoScaleDockerStrategy(ScannerStrategy):
     def _create_machine(self, never_shutdown=False):
         if len(self._machines) + 1 > self.max_machines:
             print("create machine called but limit reached")
-            return None
+            return None, 0
+
+        with self._machine_lock.writer_lock:
+            startup_event = Event()
+            self._machines_starting[startup_event] = 0
 
         try:
-            with self._machine_lock.writer_lock:
-                startup_event = Event()
-                self._machines_starting[startup_event] = 0
-
             print("starting new machine...")
             start_time = time.time()
 
@@ -658,9 +657,13 @@ class AutoScaleDockerStrategy(ScannerStrategy):
                   format(self._get_average_machine_startup_time(), startup_time))
 
             return machine, startup_time
-        except CreateDockerMachineMachineException as e:
-            print(e)
-            return None
+        except Exception as e:
+            print("could not create machine: {0}".format(e))
+            # wake up scans waiting for this machine, they will look for another one
+            with self._machine_lock.writer_lock:
+                startup_event.set()
+                self._machines_starting.pop(startup_event, None)
+            return None, 0
 
     def _on_machine_shutdown(self, machine):
         with self._machine_lock.writer_lock:
@@ -778,7 +781,6 @@ class AutoScaleDockerStrategy(ScannerStrategy):
 
             # calculate time when starting
             workers_per_machine = self.max_containers_per_machine * self.max_scans_per_container
-            workers_waiting_for_machine_start = machines_starting * workers_per_machine
             currently_working_workers = len(self._machines) * workers_per_machine
 
             items_completable_in_machine_startup_time = int(
@@ -845,6 +847,9 @@ class AutoScaleDockerStrategy(ScannerStrategy):
         return scan_promise
 
     def get_signature_version(self, engine):
+        if len(self._machines) == 0:
+            return "-"
+
         containers = self._machines[0].find_containers_by_engine(engine)
 
         if len(containers) == 0:
@@ -918,8 +923,8 @@ class AutoScaleDockerStrategy(ScannerStrategy):
                     scp_promises.append(machine.copy_image_to_machine(engine_name, export_file_name))
                     scp_promises[-1].then(
                         lambda res: self._post_update_file_scp(update_promise, engine_name, res, export_file_name),
-                        lambda err: update_promise["scp_to_workers_promises"][machine].get_engine_promise(
-                            engine_name).do_reject(err)
+                        lambda err, machine=machine: update_promise["scp_to_workers_promises"][machine]
+                        .get_engine_promise(engine_name).do_reject(err)
                     )
             else:
                 # update finished for this engine
@@ -964,7 +969,8 @@ class AutoScaleDockerStrategy(ScannerStrategy):
             image_load_promise = machine.load_update_file(export_file_name, engine_name)
             image_load_promise.then(
                 lambda res: self._post_update_loaded(update_promise, machine, engine_name, res),
-                lambda err: update_promise["worker_images_load_promises"][machine].do_reject(err)
+                lambda err: update_promise["worker_images_load_promises"][machine]
+                .get_engine_promise(engine_name).do_reject(err)
             )
         except Exception as e:
             print("EXCEPTION: _post_update_file_scp: {0}".format(e))
@@ -977,12 +983,10 @@ class AutoScaleDockerStrategy(ScannerStrategy):
             update_promise["worker_images_load_promises"][machine].get_engine_promise(engine_name).do_resolve(result)
 
             # resolve if all done
-            pending_promises = list(filter(
-                lambda x: x._state == -1,
-                reduce(
-                    lambda x, y: x and y,
-                    [list(multi_action_promise._engine_promises.values())
-                     for m, multi_action_promise in update_promise["worker_images_load_promises"].items()])))
+            all_load_promises = itertools.chain.from_iterable(
+                multi_action_promise._engine_promises.values()
+                for multi_action_promise in update_promise["worker_images_load_promises"].values())
+            pending_promises = [p for p in all_load_promises if p._state == -1]
             if len(pending_promises) == 0:
                 print("_post_update_loaded: all worker_images_load_promises done. resolving update_complete_promise...")
                 # resolve update promise
@@ -1014,8 +1018,7 @@ class AutoScaleDockerStrategy(ScannerStrategy):
                 # set up promises
                 engine_update_promise.engine_then(
                     lambda res: self._post_engine_update(update_promise, manager_machine, res),
-                    lambda err: update_promise["engine_update_promise"]._engine_promises.get_engine_promise(
-                        err["container_name"]).do_reject(err)
+                    lambda err: print("engine update failed: {0}".format(err))
                 )
                 engine_update_promise.then(
                     lambda res: update_promise["engine_update_promise"].do_resolve(res),
@@ -1093,7 +1096,7 @@ class AutoScaleDockerStrategy(ScannerStrategy):
             "worker_threads_working": len(self.pool.get_working_workers()),
             "worker_per_machine": self.max_containers_per_machine * self.max_scans_per_container,
             "worker_threads_min": self._min_workers,
-            "woerker_threads_max": self._max_workers,
+            "worker_threads_max": self._max_workers,
             "machines_active": len(self._machines),
             "machines_starting": len(self._machines_starting),
             "machines_min": self.min_machines,
@@ -1112,7 +1115,7 @@ class AutoScaleDockerStrategy(ScannerStrategy):
                         machine._shutdown_check_last_date) if not machine.never_shutdown else "-",
                     "shutdown_check_next_date":
                         str(machine._shutdown_check_last_date +
-                            datetime.timedelta(0, machine.minimal_machine_run_time ** machine._shutdown_check_backoff))
+                            datetime.timedelta(0, machine.minimal_machine_run_time * machine._shutdown_check_backoff))
                         if machine._shutdown_check_backoff is not None else "-",
                     "container_amount": len(machine.containers),
                     "containers": list(map(lambda container: {

@@ -16,7 +16,6 @@ class MultiAVClient:
     def scan(self, filename, minspeed=AV_SPEED.ALL, allow_internet=False):
         def upload_function(resolve, reject):
             try:
-                selector = "/api/v1/sample"
                 file_buf = open(filename, "rb").read()
                 files = [("file_upload", os.path.basename(filename), file_buf)]
                 fields = [("minspeed", str(minspeed.value)), ("allow_internet", "true" if allow_internet else "false")]
@@ -35,7 +34,6 @@ class MultiAVClient:
 
                 # query report and return as soon as the report has no queued or scanning entries
                 while not report_finished:
-                    selector = "/api/v1/sample/"
                     fields = [("id", str(report_id))]
                     report = postfile.get_report(self.host, fields, [])
 

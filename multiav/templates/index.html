@@ -195,7 +195,7 @@ $def with (scanners, cpu_count, AV_SPEED)
             reportIds.push(response.id);
             file.previewElement.querySelector(".status").innerHTML = "scan queued!";
         },
-        errror: function(file, response) {
+        error: function(file, response) {
             file.previewElement.querySelector(".status").innerHTML = "upload failed";
         },
         complete: function() {

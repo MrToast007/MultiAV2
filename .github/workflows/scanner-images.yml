@@ -1,0 +1,101 @@
+name: Scanner images
+
+# Builds every scanner image that needs no license and checks it answers the
+# MultiAV protocol. Licensed engines (avast, drweb, mcafee, kaspersky, ikarus,
+# escan) need vendor files and are only checked for a clear failure message.
+
+on:
+  push:
+    branches: [ main ]
+    paths: [ "multiav/plugins/**", ".github/workflows/scanner-images.yml" ]
+  pull_request:
+    paths: [ "multiav/plugins/**", ".github/workflows/scanner-images.yml" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  free-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: clamav
+            expect: infected
+          - engine: windows-defender
+            expect: infected
+            run_args: "--security-opt seccomp=multiav/seccomp.json"
+          - engine: yara
+            expect: report
+          - engine: fileinfo
+            expect: report
+          - engine: pescan
+            expect: report
+          - engine: floss
+            expect: any-json
+          - engine: shadow-server
+            mode: lookup
+            expect: lookup
+          - engine: virustotal
+            mode: lookup
+            expect: error
+          - engine: nsrl
+            mode: lookup
+            expect: error
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        working-directory: multiav/plugins
+        run: docker build --pull --tag "multiav/${{ matrix.engine }}:latest" -f "${{ matrix.engine }}/Dockerfile" .
+
+      - name: Version answers in the format MultiAV parses
+        run: |
+          out="$(docker run --rm "multiav/${{ matrix.engine }}:latest" --version)"
+          echo "$out"
+          echo "$out" | grep -E "version v.+, BuildTime: [0-9]{8}"
+
+      - name: Prepare test sample
+        run: |
+          mkdir -p samples
+          # EICAR test string, assembled at run time so the repository holds no test virus
+          printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD' '-ANTIVIRUS-TEST-FILE!$H+H*' > samples/eicar.com
+          chmod -R a+rX samples
+
+      - name: Scan or look up the sample
+        env:
+          RUN_ARGS: ${{ matrix.run_args }}
+        run: |
+          image="multiav/${{ matrix.engine }}:latest"
+          sha1="$(sha1sum samples/eicar.com | cut -d' ' -f1)"
+          if [ "${{ matrix.mode }}" = "lookup" ]; then
+            docker run --rm $RUN_ARGS "$image" lookup "$sha1" > result.json
+          else
+            docker run --rm $RUN_ARGS -v "$PWD/samples:/malware:ro" "$image" eicar.com > result.json
+          fi
+          cat result.json
+          python3 .github/scripts/check_scan_result.py "${{ matrix.expect }}" result.json
+
+      - name: Update command works
+        if: matrix.engine == 'clamav' || matrix.engine == 'yara'
+        run: docker run --rm "multiav/${{ matrix.engine }}:latest" update
+
+  licensed-engine-message:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [ avast, drweb, mcafee, kaspersky, ikarus, escan ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build without vendor files fails with instructions
+        working-directory: multiav/plugins
+        run: |
+          if docker build -f "${{ matrix.engine }}/Dockerfile" . > build.log 2>&1; then
+            echo "expected the build to stop without vendor files"; exit 1
+          fi
+          grep "needs vendor files" build.log

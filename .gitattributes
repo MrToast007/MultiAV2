@@ -1,0 +1,3 @@
+# scanner images are built on Linux; keep their scripts and Dockerfiles LF everywhere
+multiav/plugins/** text eol=lf
+*.sh text eol=lf

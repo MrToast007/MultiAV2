@@ -11,6 +11,7 @@ from rwlock import RWLock
 
 from multiav.multiactionpromise import MultiActionPromise
 from multiav.exceptions import CreateNetworkException, PullPluginException, CreateDockerMachineMachineException
+from multiav.images import build_image_command, image_name_without_tag, image_ref
 from multiav.parallelpromise import ParallelPromise
 
 
@@ -84,7 +85,7 @@ class DockerMachine:
         with self._container_lock.writer_lock:
             containers_to_remove = []
             for container_data in self._list_running_containers():
-                # [['malice/floss:latest','floss'], ...]
+                # [['multiav/floss:latest','multiav-floss-...'], ...]
                 if len(container_data) < 2:
                     continue
 
@@ -135,7 +136,7 @@ class DockerMachine:
             if engine.is_disabled():
                 continue
 
-            if "malice/{0}".format(engine.container_name) in pulled_images:
+            if image_ref(engine.container_name) in pulled_images:
                 # print("Container {0} already pulled on machine {1}".format(engine.name, self.id))
                 continue
 
@@ -214,7 +215,7 @@ class DockerMachine:
         return container
 
     def _list_current_images(self):
-        cmd = "docker images --format \"{{.Repository}}\" malice/*:current"
+        cmd = "docker images --format \"{{{{.Repository}}}}\" {0}".format(image_ref("*", "current"))
         output = self.execute_command(cmd)
         output = output.replace("\"", "")
         images = output.split("\n")
@@ -238,13 +239,12 @@ class DockerMachine:
         return [f[len(images_identifier):][:-4] for f in os.listdir(images_path) if images_identifier in f]
 
     def _get_engine_from_image_name(self, image_name):
-        # normalize image name (remove tag)
-        image_name = image_name[:image_name.find(":")] if image_name.find(":") != -1 else image_name
+        image_name = image_name_without_tag(image_name)
 
         # find class
         for engine_class in self.engine_classes:
             engine = engine_class(self.cfg_parser)
-            if "malice/" + engine.container_name == image_name:
+            if image_ref(engine.container_name) == image_name:
                 return engine
 
         return None
@@ -385,7 +385,7 @@ class DockerMachine:
         def _export_images_internal(resolve, reject, output_file, engine_names):
             try:
                 print("saving update images as {0} to disk now...".format(output_file))
-                images = " ".join(["malice/{0}:current".format(engine_name) for engine_name in engine_names])
+                images = " ".join([image_ref(engine_name, "current") for engine_name in engine_names])
                 result = self.run_command("docker save {1} -o {0}".format(output_file, images))
 
                 if not result.ok:
@@ -727,7 +727,7 @@ class DockerMachineMachine(DockerMachine):
             if engine.is_disabled():
                 continue
 
-            if not force and "malice/{0}".format(engine.container_name) in loaded_images:
+            if not force and image_ref(engine.container_name) in loaded_images:
                 # print("Container {0} already pulled on machine {1}".format(engine.name, self.id))
                 continue
 
@@ -831,12 +831,14 @@ class DockerMachineMachine(DockerMachine):
 
 
 CONTAINER_STARTUP_DELAY_SECONDS = 1
+# written by `avscan update` inside every scanner image
+SIGNATURE_DATE_FILE = "/opt/multiav/UPDATED"
 
 
 def parse_running_containers(output):
     """Parse `docker ps --format "{{.Image}},{{.Names}}"` output.
 
-    Returns e.g. [['malice/floss:latest', 'multiav-floss-...'], ...]
+    Returns e.g. [['multiav/floss:latest', 'multiav-floss-...'], ...]
     """
     containers = []
     for line in output.splitlines():
@@ -873,7 +875,7 @@ class DockerContainer():
                 raise Exception("Container run failed")
 
     def _get_tag(self):
-        cmd = "docker images malice/{0}:updated".format(self.engine.container_name)
+        cmd = "docker images {0}".format(image_ref(self.engine.container_name, "updated"))
         output = self.machine.execute_command(cmd)
 
         return "updated" if self.engine.container_name in output else "latest"
@@ -912,47 +914,22 @@ class DockerContainer():
 
         return ParallelPromise(lambda resolve, reject: pull_wrapper(resolve, reject))
 
-    def _pull(self, set_active=True):
-        # seriell pull function
+    def _build_image(self, refresh):
+        cmd = build_image_command(self.engine, refresh=refresh)
+        print("building docker image {0}: {1}".format(image_ref(self.engine.container_name, "latest"), cmd))
+        result = self.machine.run_command(cmd)
+        if not result.ok:
+            print(result.output)
+            return False
+
+        print("Built image for plugin {0} successfully!".format(self.engine.container_name))
+        return True
+
+    def _pull(self, set_active=True, refresh=False):
+        # serial build function: images are built from multiav/plugins, never pulled from a registry
         try:
-            # pull or build new container
-            if self.engine.container_build_url_override is not None or len(self.engine.container_build_params) != 0:
-                container_url = ""
-                if self.engine.container_build_url_override:
-                    container_url = self.engine.container_build_url_override
-                else:
-                    container_url = "https://github.com/malice-plugins/{0}.git".format(self.engine.container_name)
-
-                print("building docker container malice/{0}:latest from url: {1}".format(self.engine.container_name,
-                                                                                         container_url))
-                cmd = "docker build --tag malice/{0}:latest$BUILDARGS$ {1}".format(self.engine.container_name,
-                                                                                   container_url)
-
-                # set build params (e.g license keys)
-                if len(self.engine.container_build_params) == 0:
-                    cmd = cmd.replace("$BUILDARGS$", "")
-                else:
-                    cmd = cmd.replace("$BUILDARGS$", "".join(map(lambda kv: " --build-arg " + kv[0] + "=" + kv[1],
-                                                                 self.engine.container_build_params.items())))
-
-                result = self.machine.run_command(cmd)
-
-                if not result.ok:
-                    print(result.output)
-                    return False
-
-                print("Built container for plugin {0} successfully!".format(self.engine.container_name))
-            else:
-                print("pulling docker container malice/{0}".format(self.engine.container_name))
-                cmd = "docker pull malice/{0}".format(self.engine.container_name)
-
-                result = self.machine.run_command(cmd)
-
-                if not result.ok:
-                    print(result.output)
-                    return False
-
-                print("Pulled container for plugin {0} successfully!".format(self.engine.container_name))
+            if not self._build_image(refresh):
+                return False
 
             # any additional files required?
             if len(self.engine.container_additional_files) != 0:
@@ -1033,15 +1010,15 @@ class DockerContainer():
 
     def get_run_web_command(self):
         network_name = self.network_internet_name if self.engine.container_requires_internet else self.network_no_internet_name
-        cmd = "docker run -d --name {0} --net {1}$DOCKERPARAMS$ --rm malice/{2}:current$CMDARGS$ web".\
-            format(self.id, network_name, self.engine.container_name)
+        cmd = "docker run -d --name {0} --net {1}$DOCKERPARAMS$ --rm {2}$CMDARGS$ web".\
+            format(self.id, network_name, image_ref(self.engine.container_name, "current"))
         return self._replace_run_command_variables(cmd)
 
     def get_run_and_scan_command(self, file_to_scan):
         network_name = self.network_internet_name if self.engine.container_requires_internet else self.network_no_internet_name
         cmd = "docker run --name {0} --net {1}$DOCKERPARAMS$ --rm " \
-              "-v /tmp/malware:/malware:ro malice/{2}:current$CMDARGS$ {3}".\
-            format(self.id, network_name, self.engine.container_name, file_to_scan)
+              "-v /tmp/malware:/malware:ro {2}$CMDARGS$ {3}".\
+            format(self.id, network_name, image_ref(self.engine.container_name, "current"), file_to_scan)
         return self._replace_run_command_variables(cmd)
 
     def run(self):
@@ -1067,7 +1044,7 @@ class DockerContainer():
 
     def is_pulled(self):
         # latest must always exist
-        cmd = "docker images malice/{0}:current".format(self.engine.container_name)
+        cmd = "docker images {0}".format(image_ref(self.engine.container_name, "current"))
         output = self.machine.execute_command(cmd)
         res = self.engine.container_name in output
         return res
@@ -1115,7 +1092,7 @@ class DockerContainer():
         return True
 
     def get_container_version(self):
-        cmd = "docker run --rm malice/{0}:current --version".format(self.engine.container_name)
+        cmd = "docker run --rm {0} --version".format(image_ref(self.engine.container_name, "current"))
 
         # e.g: floss version v0.1.0, BuildTime: 20190209
         output = self.machine.execute_command(cmd)
@@ -1136,8 +1113,8 @@ class DockerContainer():
         return version, buildtime
 
     def get_signature_version(self):
-        cmd = "docker run --rm --entrypoint cat malice/{0}:current /opt/malice/UPDATED".format(
-            self.engine.container_name)
+        cmd = "docker run --rm --entrypoint cat {0} {1}".format(
+            image_ref(self.engine.container_name, "current"), SIGNATURE_DATE_FILE)
         output = self.machine.execute_command(cmd)
 
         if "No such file or directory" in output or "Unable to find image" in output:
@@ -1146,7 +1123,7 @@ class DockerContainer():
         return output
 
     def remove_image(self, tag):
-        cmd = "docker rmi malice/{0}:{1}".format(self.engine.container_name, tag)
+        cmd = "docker rmi {0}".format(image_ref(self.engine.container_name, tag))
         output = self.machine.execute_command(cmd)
 
         if "Error" in output and "No such image" not in output:
@@ -1156,7 +1133,8 @@ class DockerContainer():
         return True
 
     def addtag(self, current_tag, new_tag):
-        cmd = "docker tag malice/{0}:{1} malice/{0}:{2}".format(self.engine.container_name, current_tag, new_tag)
+        cmd = "docker tag {0} {1}".format(image_ref(self.engine.container_name, current_tag),
+                                          image_ref(self.engine.container_name, new_tag))
         output = self.machine.execute_command(cmd)
 
         if "Error" in output and "No such image" not in output:
@@ -1196,8 +1174,8 @@ class DockerContainer():
 
             # pull container
             if self.engine.update_pull_supported:
-                # Check for docker image update on the store
-                if not self._pull():
+                # rebuild the image without cache so engine downloads are refreshed
+                if not self._pull(refresh=True):
                     print("[{0}] Update failed. Could not pull container!".format(self.engine.container_name))
                     raise Exception("pull failed")
 
@@ -1206,11 +1184,12 @@ class DockerContainer():
 
             if self.engine.update_command_supported:
                 # cleanup :old and :updated image (they may not exist, so the result is ignored)
-                cmd = "docker rmi malice/{0}:updated malice/{0}:old".format(self.engine.container_name)
+                cmd = "docker rmi {0} {1}".format(image_ref(self.engine.container_name, "updated"),
+                                                 image_ref(self.engine.container_name, "old"))
                 self.machine.run_command(cmd)
 
                 # run new container to do the update
-                cmd = "docker run --name {0} malice/{1}:latest update".format(self.id, self.engine.container_name)
+                cmd = "docker run --name {0} {1} update".format(self.id, image_ref(self.engine.container_name, "latest"))
                 result = self.machine.run_command(cmd)
                 if not result.ok:
                     print("[{0}] Docker run update command failed: {1}".format(self.engine.container_name,
@@ -1219,7 +1198,7 @@ class DockerContainer():
                     raise Exception("update command failed")
 
                 # save updated container as new image with tag updated
-                cmd = "docker commit {0} malice/{1}:updated".format(self.id, self.engine.container_name)
+                cmd = "docker commit {0} {1}".format(self.id, image_ref(self.engine.container_name, "updated"))
                 result = self.machine.run_command(cmd)
                 if not result.ok:
                     print("[{0}] Docker commit failed: {1}".format(self.engine.container_name, result.output))

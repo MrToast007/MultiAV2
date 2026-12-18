@@ -1,0 +1,4 @@
+# Shared by every scanner image build; licensed engines override this with
+# <engine>/Dockerfile.dockerignore so only they see their own vendor files.
+**/__pycache__
+*/vendor/*

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multiav"
-version = "0.2.0"
-description = "Multi antivirus scanner with a web UI and JSON API, powered by malice docker plugins"
+version = "0.3.0"
+description = "Multi antivirus scanner with a web UI and JSON API, running each engine in its own docker image"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Sakkiii" }, { name = "Joxean Koret" }]
@@ -39,7 +39,13 @@ packages = ["multiav"]
 include-package-data = true
 
 [tool.setuptools.package-data]
-multiav = ["config.cfg", "seccomp.json", "templates/*.html", "static/*"]
+multiav = [
+    "config.cfg", "seccomp.json", "templates/*.html", "static/*",
+    # scanner images; vendor/ only ships its README so license files are never packaged
+    "plugins/.dockerignore", "plugins/*/Dockerfile", "plugins/*/Dockerfile.dockerignore",
+    "plugins/*/*.py", "plugins/*/*.ini", "plugins/*/vendor/README.md",
+    "plugins/common/*.sh", "plugins/common/multiav_plugin/*.py",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

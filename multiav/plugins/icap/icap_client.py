@@ -143,7 +143,9 @@ def _connect(target, timeout):
         raise IcapError("cannot connect to ICAP server {0}: {1}".format(target.uri, err)) from err
     if not target.use_tls:
         return sock
-    return ssl.create_default_context().wrap_socket(sock, server_hostname=target.host)
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context.wrap_socket(sock, server_hostname=target.host)
 
 
 def _send_chunked(sock, handle):

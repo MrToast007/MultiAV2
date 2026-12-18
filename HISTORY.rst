@@ -16,6 +16,9 @@ History
 * Removed discontinued engines: AVG, Avira, BitDefender, Comodo, F-Prot, F-Secure and Sophos.
 * VirusTotal's key is passed as an environment variable instead of a command-line flag.
 * New "Scanner images" workflow builds and EICAR-tests every free image.
+* ICAP engine: any antivirus server that speaks ICAP (ESET, Bitdefender Security Server, WithSecure Atlant,
+  Sophos SAVDI, Kaspersky Scan Engine, ...) can be added with an ``[ICAP:<Name>]`` config section.
+* Environment overrides for sections with punctuation use "_" (``[ICAP:ESET] URL`` -> ``MULTIAV_ICAP_ESET_URL``).
 
 0.2.0 (2026-12-18)
 ~~~~~~~~~~~~~~~~~~

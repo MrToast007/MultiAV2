@@ -60,6 +60,10 @@ Licensed engines need files only the vendor can give you. Put them in `multiav/p
 (each folder has a README listing what to add), then set `DISABLED=False` for that engine. Those folders
 are git-ignored and only visible to their own image build, so keys are never committed or shared between images.
 
+ICAP servers need no vendor files: add a `[ICAP:<Name>]` section with the server's `URL` (see the example at
+the end of `config.cfg`). Each section becomes its own engine and image (`multiav/icap-<name>`); the antivirus
+runs and updates itself on that server, and its ISTag is shown as the engine version.
+
 The `Scanner images` GitHub workflow builds every free image and scans the EICAR test file with it.
 
 ### Development
@@ -98,6 +102,8 @@ pytest
   * Kaspersky Endpoint Security for Linux [**Requires License**, experimental, not for US customers]
   * IKARUS T3 [**Requires Files from IKARUS**, experimental]
   * eScan for Linux [**Requires Installer**, experimental]
+  * Any antivirus server that speaks ICAP (ESET File Security, Bitdefender Security Server, WithSecure Atlant,
+    Sophos SAVDI, Kaspersky Scan Engine, Skyhigh Web Gateway, c-icap + ClamAV) - one `[ICAP:<Name>]` section per server
 * **Gain additional information using 7 Intel, File format or Metadata plugins**:
   * FileInfo (libmagic, ssdeep, TrID and ExifTool)
   * FLOSS (Mandiant)

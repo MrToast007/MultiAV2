@@ -45,6 +45,8 @@ jobs:
           - engine: nsrl
             mode: lookup
             expect: error
+          - engine: icap
+            expect: error
     steps:
       - uses: actions/checkout@v4
 

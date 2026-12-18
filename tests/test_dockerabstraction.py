@@ -53,7 +53,7 @@ def test_run_command_should_pass_only_the_file_name_to_the_scanner_image():
 def test_virustotal_key_should_reach_the_container_as_an_environment_variable():
     container = make_container(CVirusTotalMalicePlugin, "[VirusTotal]\nAPI_KEY=abc 123\n")
     args = shlex.split(container.get_run_and_scan_command("lookup ff"))
-    assert "--env=VT_API_KEY=abc 123" in args
+    assert args[args.index("--env") + 1] == "VT_API_KEY=abc 123"
     assert "--api" not in " ".join(args)
 
 

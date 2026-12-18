@@ -40,6 +40,7 @@
 import glob
 import json
 import os
+import re
 import shlex
 
 from enum import Enum
@@ -52,6 +53,7 @@ from multiav.scannerstrategy import ScannerStrategy
 MALWARE_DIR = "/tmp/malware"
 SCANNER_COMMAND = "/usr/local/bin/avscan"
 NSRL_DATABASE_MOUNT = "/opt/nsrl/rds.db"
+ICAP_SECTION_PREFIX = "ICAP:"
 SAMPLE_FILE_MODE = 0o664
 MIN_JSON_RESPONSE_LENGTH = len('{"0":0}')
 HASH_LOOKUP_MAX_ATTEMPTS = 3
@@ -108,6 +110,10 @@ class CDockerAvScanner():
         self.container_build_url_override = self.cfg_parser.gets(self.name, "DOCKER_BUILD_URL_OVERRIDE", None)
         self.container_run_command_arguments = dict()
         self.container_run_docker_parameters = dict()
+        # passed to the container as --env NAME=VALUE (quoted), e.g. API keys
+        self.container_environment = dict()
+        # folder under multiav/plugins holding the Dockerfile; defaults to container_name
+        self.plugin_folder = None
         self.container_build_params = dict()
         self.update_pull_supported = True
         self.update_command_supported = True
@@ -330,7 +336,7 @@ class CVirusTotalMalicePlugin(CDockerHashLookupService):
         self.container_name = "virustotal"
         api_key = (cfg_parser.gets(self.name, "API_KEY", "") or "").strip()
         if api_key:
-            self.container_run_docker_parameters["--env"] = shlex.quote("VT_API_KEY={0}".format(api_key))
+            self.container_environment["VT_API_KEY"] = api_key
         self.update_command_supported = False
 
 
@@ -356,6 +362,46 @@ class CIkarusMalicePlugin(CDockerAvScanner):
         self.container_run_docker_parameters["--shm-size"] = "256m"  # default is 64m. Bus error on scan if omitted
 
 
+class CIcapScanner(CDockerAvScanner):
+    """An antivirus server reached over ICAP, configured by an [ICAP:<Name>] section.
+
+    One subclass per section is created by icap_engine_classes(); each gets its own
+    image tag (multiav/icap-<name>) built from the shared multiav/plugins/icap folder.
+    """
+    SECTION = None
+
+    def __init__(self, cfg_parser):
+        CDockerAvScanner.__init__(self, cfg_parser, self.SECTION)
+        label = self.SECTION[len(ICAP_SECTION_PREFIX):]
+        self.speed = AV_SPEED.FAST
+        self.plugin_type = PLUGIN_TYPE.AV
+        self.container_name = "icap-{0}".format(icap_slug(label))
+        self.plugin_folder = "icap"
+        # the ICAP server is outside the container, so the container needs a routed network
+        self.container_requires_internet = int(cfg_parser.gets(self.name, "ENABLE_INTERNET_ACCESS", 1)) == 1
+        self.container_environment["ICAP_URL"] = (cfg_parser.gets(self.name, "URL", "") or "").strip()
+        self.container_environment["ICAP_MODE"] = (cfg_parser.gets(self.name, "MODE", "respmod") or "").strip()
+        self.container_environment["ICAP_NAME"] = label
+        self.update_command_supported = False
+
+
+def icap_slug(label):
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    if not slug:
+        raise ValueError("[{0}{1}] needs a name made of letters or digits".format(ICAP_SECTION_PREFIX, label))
+    return slug
+
+
+def icap_engine_classes(cfg_parser):
+    """One engine class per [ICAP:<Name>] section in the config."""
+    classes = []
+    for section in cfg_parser.sections():
+        if section.startswith(ICAP_SECTION_PREFIX) and len(section) > len(ICAP_SECTION_PREFIX):
+            class_name = "CIcap_{0}".format(icap_slug(section[len(ICAP_SECTION_PREFIX):]).replace("-", "_"))
+            classes.append(type(class_name, (CIcapScanner,), {"SECTION": section}))
+    return classes
+
+
 ENGINE_CLASSES = (CFileInfo, CWindowsDefenderMalicePlugin, CAvastMalicePlugin,
                   CClamAVMalicePlugin, CDrWebMalicePlugin, CEScanMalicePlugin,
                   CKasperskyMalicePlugin, CMcAfeeMalicePlugin, CYaraMalicePlugin,
@@ -371,7 +417,7 @@ class InvalidScannerStrategyException(Exception):
 # -----------------------------------------------------------------------
 class CMultiAV:
     def __init__(self, scanner_strategy, config_parser, auto_pull=False, auto_start=False):
-        self.engines = list(ENGINE_CLASSES)
+        self.engines = list(ENGINE_CLASSES) + icap_engine_classes(config_parser)
 
         self.parser = config_parser
 

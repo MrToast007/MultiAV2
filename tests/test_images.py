@@ -15,7 +15,7 @@ def test_image_ref_should_use_multiav_repository():
 
 @pytest.mark.parametrize("engine_class", ENGINE_CLASSES, ids=lambda engine_class: engine_class.__name__)
 def test_every_engine_should_have_a_dockerfile_and_engine_module(engine_class):
-    folder = os.path.join(images.PLUGINS_DIR, engine_class(make_config("")).container_name)
+    folder = os.path.join(images.PLUGINS_DIR, images.plugin_folder(engine_class(make_config(""))))
     assert os.path.isfile(os.path.join(folder, "Dockerfile"))
     assert os.path.isfile(os.path.join(folder, "engine.py"))
 

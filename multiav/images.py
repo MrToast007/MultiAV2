@@ -35,12 +35,16 @@ def resolve_build_context(cfg_parser):
     return configured or PLUGINS_DIR
 
 
-def dockerfile_path(build_context, container_name):
-    relative = "{0}/Dockerfile".format(container_name)
+def plugin_folder(engine):
+    return engine.plugin_folder or engine.container_name
+
+
+def dockerfile_path(build_context, folder):
+    relative = "{0}/Dockerfile".format(folder)
     if is_remote_context(build_context):
         # for remote contexts docker resolves -f inside the context
         return relative
-    return os.path.join(build_context, container_name, "Dockerfile")
+    return os.path.join(build_context, folder, "Dockerfile")
 
 
 def _build_args(build_params):
@@ -65,5 +69,5 @@ def build_image_command(engine, refresh=False):
         args.append(engine.container_build_url_override)
     else:
         build_context = resolve_build_context(engine.cfg_parser)
-        args += ["-f", dockerfile_path(build_context, engine.container_name), build_context]
+        args += ["-f", dockerfile_path(build_context, plugin_folder(engine)), build_context]
     return shlex.join(args)

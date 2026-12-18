@@ -850,6 +850,15 @@ def parse_running_containers(output):
     return containers
 
 
+def format_docker_parameters(engine):
+    """Render an engine's docker run options; environment values are shell-quoted."""
+    parts = [key + "=" + value if value is not None else key
+             for key, value in engine.container_run_docker_parameters.items()]
+    for name, value in getattr(engine, "container_environment", {}).items():
+        parts.append("--env " + shlex.quote("{0}={1}".format(name, value)))
+    return "".join(" " + part for part in parts)
+
+
 class DockerContainer():
     def __init__(self, machine, engine, max_scans_per_container, network_no_internet_name, network_internet_name,
                  id_overwrite=None, run_now=False):
@@ -990,13 +999,8 @@ class DockerContainer():
         return scans
 
     def _replace_run_command_variables(self, cmd):
-        # set docker parameters
-        if len(self.engine.container_run_docker_parameters) == 0:
-            cmd = cmd.replace("$DOCKERPARAMS$", "")
-        else:
-            cmd = cmd.replace("$DOCKERPARAMS$", " " + " ".join(
-                map(lambda kv: kv[0] + "=" + kv[1] if kv[1] is not None else kv[0],
-                    self.engine.container_run_docker_parameters.items())))
+        # set docker parameters and environment
+        cmd = cmd.replace("$DOCKERPARAMS$", format_docker_parameters(self.engine))
 
         # set command arguments
         if len(self.engine.container_run_command_arguments) == 0:
